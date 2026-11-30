@@ -2402,7 +2402,7 @@ local function restore_embedded_chapter_map(store,all,book,record,path,kind,forc
     return true
 end
 
-function Store:file_record_fast(path,relink)
+function Store:file_record_fast(path,relink,exact_path)
     if not path then return nil end
     local normalized=normalize_path(path)
     local current_size
@@ -2433,6 +2433,7 @@ function Store:file_record_fast(path,relink)
             end
         end
     end
+    if exact_path then return nil end
     local wanted_name=filename_key(path)
     if wanted_name=="" then return nil end
     local matches={}
@@ -2622,10 +2623,10 @@ function Store:orphan_miuread_files(limit)
     return out
 end
 
-function Store:recover_miuread_file(path,relink)
-    local book,record,kind=self:file_record_fast(path,relink)
+function Store:recover_miuread_file(path,relink,identity)
+    local book,record,kind=self:file_record_fast(path,relink,true)
     if book then return book,record,kind,"record" end
-    local meta=self:epub_identity(path,true)
+    local meta=identity or self:epub_identity(path,true)
     local book_id=type(meta)=="table" and tostring(meta.book_id or "") or ""
     if book_id=="" then return nil end
     book,record,kind=self:file_record_from_identity(path,meta,relink)

@@ -10,7 +10,11 @@ function M.title_key(value)
     end
     text=text:gsub("^chapter%s*[%d%.%-]+[%s:%.%-]*","")
     text=text:gsub("^[%d%.%-%s]+",""):gsub("^、", "")
-    return text:gsub("[%s%p]",""):gsub("[。，：；！？《》【】（）]","")
+    text=text:gsub("[%s%p]","")
+    for _,punctuation in ipairs({"。","，","：","；","！","？","《","》","【","】","（","）"}) do
+        text=text:gsub(punctuation,"")
+    end
+    return text
 end
 function M.snapshot(ui)
     local toc=ui and ui.toc
@@ -39,13 +43,50 @@ function M.current_index(ui)
     if index and index>=1 then return math.floor(index) end
 end
 local function number_of(v) return tonumber(v or 0) or 0 end
+local function chapter_uid(row)
+    return tostring(row and (row.uid or row.chapterUid or row.chapter_uid) or "")
+end
+
+function M.upload_rows(record,book,current_uid)
+    local chapter_map=record.chapter_map or {}
+    local version=tonumber(record.progress_source_book_version)
+    local book_version=tonumber(book.version)
+    if version==0 then version=nil end
+    if book_version==0 then book_version=nil end
+    local catalog=book.catalog_complete and (not version or not book_version or version==book_version)
+        and book.catalog or chapter_map
+    local rows,index={},nil
+    for _,row in ipairs(catalog or {}) do
+        local uid=chapter_uid(row)
+        if uid~="" and not row.structural then
+            rows[#rows+1]={key=uid,title=tostring(row.title or row.chapterTitle or "")}
+            if uid==current_uid then index=#rows end
+        end
+    end
+    if not index and current_uid and current_uid~="" then
+        local title=""
+        for _,row in ipairs(chapter_map) do
+            if chapter_uid(row)==current_uid then title=tostring(row.title or row.chapterTitle or "");break end
+        end
+        rows[#rows+1]={key=current_uid,title=title}
+        index=#rows
+    end
+    return rows,index
+end
+
+local function matching_title(title,cloud)
+    local key=M.title_key(title)
+    if cloud and key=="" then return tostring(title or ""):gsub("%s","") end
+    return key
+end
+
 function M.targets(entry,local_rows,index)
     if not entry then return {} end
     index=number_of(index)
     if index<1 then return {} end
     local local_row=local_rows[index]
     if not local_row then return {} end
-    local manual=entry.manual and entry.manual[tostring(index)]
+    local manual=entry.manual and entry.manual[tostring(local_row.key or index)]
     if type(manual)=="table" and #manual>0 then
         local out={}
         for _,target in ipairs(manual) do
@@ -62,15 +103,21 @@ function M.targets(entry,local_rows,index)
         end
         return out
     end
-    local key=M.title_key(local_row.title)
+    local cloud=local_row.key~=nil
+    local key=matching_title(local_row.title,cloud)
     if key=="" then return {} end
+    if cloud then
+        for i,row in ipairs(local_rows) do
+            if i~=index and matching_title(row.title,true)==key then return {} end
+        end
+    end
     -- A unique remote chapter title in a single bound book is sufficient.
     -- For multiple books (anthologies), each may contribute an exact title.
     local candidates={}
     for id,book in pairs(entry.books or {}) do
         local found={}
         for _,remote in ipairs(book.catalog or {}) do
-            if M.title_key(remote.title)==key then found[#found+1]=remote end
+            if matching_title(remote.title,cloud)==key then found[#found+1]=remote end
         end
         if #found==1 then
             local remote=found[1]
@@ -100,11 +147,11 @@ function M.bounds(ui,local_rows,index)
 end
 -- Check cached public quote snippets against the current local TOC interval.
 -- This runs only on an explicit user action, not at every page turn.
-function M.vote_for_current(ui,local_rows,index,remote_books,load_groups)
+function M.vote_for_current(ui,local_rows,index,remote_books,load_groups,quote_finder)
     local doc=ui and ui.document
     local bounds=M.bounds(ui,local_rows,index)
-    if not bounds or not bounds.ending or not doc or
-        type(doc.findAllText)~="function" or type(doc.compareXPointers)~="function" then
+    if not quote_finder and (not bounds or not bounds.ending or not doc or
+        type(doc.findAllText)~="function" or type(doc.compareXPointers)~="function") then
         return nil,"本地章节边界不足，无法按原文匹配"
     end
     local votes={}
@@ -120,7 +167,10 @@ function M.vote_for_current(ui,local_rows,index,remote_books,load_groups)
                     if #quote>=18 and #quote<=450 and attempts<60 and not seen_quotes[quote] then
                         seen_quotes[quote]=true
                         attempts=attempts+1
-                        local ok,hits=pcall(doc.findAllText,doc,quote,true,0,16,false,0)
+                        local ok,hits
+                        if quote_finder then
+                            if quote_finder(quote) then score=score+1 end
+                        else ok,hits=pcall(doc.findAllText,doc,quote,true,0,16,false,0) end
                         if ok and type(hits)=="table" then
                             for _,hit in ipairs(hits) do
                                 local x0,x1=hit.start,hit["end"]
@@ -142,7 +192,7 @@ function M.vote_for_current(ui,local_rows,index,remote_books,load_groups)
         end
         if attempts>=60 then break end
     end
-    if type(doc.clearSelection)=="function" then pcall(doc.clearSelection,doc) end
+    if doc and type(doc.clearSelection)=="function" then pcall(doc.clearSelection,doc) end
     table.sort(votes,function(a,b) return a.score>b.score end)
     if #votes==0 then return nil,"无足够原文证据，请手动选择章节" end
     if #votes>1 and votes[1].score==votes[2].score then return nil,"多个章节同分，请手动选择" end

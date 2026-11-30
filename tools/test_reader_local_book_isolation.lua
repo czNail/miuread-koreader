@@ -190,7 +190,7 @@ local function new_plugin(opts)
                 return 0
             end,
             file_record_fast=function() return nil end,
-            identify_file=function() return nil end,
+            recover_miuread_file=function() return nil end,
             record_recent_read=function()
                 recent_persisted_calls=recent_persisted_calls+1
             end,

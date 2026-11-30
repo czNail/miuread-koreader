@@ -1663,7 +1663,7 @@ function Downloader:_download_pdf(book,opt,progress,checkpoint,native)
             pdf_login_session=online and self.store:auth().login_session_id or nil,
             eink_content_mode=opt.eink_content_mode,complete=true,pending_file=pending,
             pending_install=pending~=nil,expected_chapter_count=0,chapter_count=0,
-            sync_enabled=false,progress_sync_enabled=false,read_report_enabled=false}
+            sync_enabled=false,progress_sync_enabled=false,read_report_enabled=version>0}
     end
     local ok,record=pcall(publish_pdf)
     os.remove(stage)

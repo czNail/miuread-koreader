@@ -701,7 +701,7 @@ function Plugin:_reader_session_classify_ready(path,preserve_session)
                 logger.warn("[MiuRead][ReaderSession] identity recovery failed",tostring(recovered))
             end
         else
-            book=self.store and self.store:file_record_fast(path,false) or nil
+            book=self.store and self.store:file_record_fast(path,false,true) or nil
         end
         if book then
             kind="weread"
@@ -5458,8 +5458,7 @@ function Plugin:_home_apply_cover_path(book_id,path)
             changed=true
         end
     end
-    local hero_id=self:_home_cover_render_id(self._home_hero)
-    hero_id=tostring(hero_id or "")
+    local hero_id=tostring(self:_home_cover_render_id(self._home_hero) or "")
     apply(self._home_hero)
     for _,entry in ipairs((self._home_book_row_index or {})[book_id] or {}) do apply(entry.book) end
     local current=HomeView.current()
@@ -5878,7 +5877,7 @@ function Plugin:_home_tab_choices(home,include_hidden)
     for _,source in ipairs(self:_home_library_source_keys("shelf")) do
         add(source,"shelf",labels[source] or source)
     end
-    add("local","device","本地导入")
+    add("local","device","本地书库")
     add("recent","recent","最近")
     return choices
 end
@@ -6183,6 +6182,84 @@ function Plugin:_home_lockscreen_sources_for_reader(path)
     return self:_home_lockscreen_sources{file=path,bookId=book_id,book_id=book_id}
 end
 
+
+function Plugin:_schedule_online_reader_cover(book,record)
+    local id=tostring(book and (book.bookId or book.book_id) or "")
+    local url=tostring(book and (book.cover or book.coverUrl) or record.cover or "")
+    if url=="" then url=tostring(record.cover or "") end
+    local path=normalized_reader_file(record.file)
+    if id=="" or not url:match("^https?://") or not path then return end
+    local owner=home_owner() or self
+    local home=owner:_home_preferences()
+    if home.lockscreen_recent==false or (home.lockscreen_provider and home.lockscreen_provider~="native") then return end
+    if #owner:_home_lockscreen_sources{file=path,bookId=id,cover_path=record.cover_path}>0 then return end
+    local pending=HOME_SESSION.online_cover_work
+    if pending then
+        if pending.id==id then return end
+        pending.async:cancel("reader changed book")
+        HOME_SESSION.online_cover_work=nil
+    end
+    local retry={bookId=id,cover=url}
+    if not owner:_cover_retry_allowed(retry) then return end
+    local async=Async:new(owner.store,{disable_fallback=true,poll_interval=.4})
+    if not async:available() then return end
+    local work={id=id,async=async}
+    HOME_SESSION.online_cover_work=work
+
+    local function fetch()
+        if HOME_SESSION.online_cover_work~=work then return end
+        if HOME_SESSION.suspended or reader_close_active() or not self:is_online()
+            or tostring(HOME_SESSION.reader_session_book_id or "")~=id then
+            HOME_SESSION.online_cover_work=nil
+            return
+        end
+        if #owner:_home_lockscreen_sources{file=path,bookId=id}>0 then
+            HOME_SESSION.online_cover_work=nil
+            return
+        end
+        if not self:_reader_background_idle() and not work.deferred then
+            work.deferred=true
+            UIManager:scheduleIn(2,fetch)
+            return
+        end
+        if not self:_reader_background_idle() then
+            HOME_SESSION.online_cover_work=nil
+            return
+        end
+        local cover_dir=owner.store.covers_dir
+        local started=async:run("online-reader-cover",function()
+            local store={covers_dir=cover_dir,auth=function() return {cookies={}} end,
+                get=function(_,_,default) return default end}
+            return Library:new(nil,Http:new(store),store):cache_cover(retry,{
+                retries=0,timeout={5,10},persist_index=false,skip_index_lookup=true,
+            })
+        end,function(result)
+            if HOME_SESSION.online_cover_work~=work then return end
+            HOME_SESSION.online_cover_work=nil
+            if not (result and result.ok and result.value) then
+                owner:_cover_retry_failed(retry,"online reader cover unavailable")
+                return
+            end
+            owner:_cover_retry_succeeded(retry)
+            owner:_remember_cover_path(id,result.value)
+            local current=normalized_reader_file(HOME_SESSION.reader_session_file)
+            if current and tostring(HOME_SESSION.reader_session_book_id or "")==id then
+                owner:_home_update_lockscreen_session{file=current,bookId=id,cover_path=result.value}
+            end
+        end,20)
+        if not started then HOME_SESSION.online_cover_work=nil end
+    end
+    UIManager:scheduleIn(3,fetch)
+end
+
+function Plugin:_retry_online_reader_cover()
+    local path=normalized_reader_file(self:_current_document_path())
+    if not path then return end
+    local book,record=self.store:file_record_fast(path,false)
+    if record and (record.eink_content_mode=="eink-online" or record.variant=="online") then
+        self:_schedule_online_reader_cover(book,record)
+    end
+end
 
 function Plugin:_home_update_lockscreen_session(book)
     local home=self:_home_preferences()
@@ -8409,17 +8486,46 @@ function Plugin:_set_home_local_shelf_mode(mode)
     return true
 end
 
-function Plugin:_home_apply_local_inline_section(refresh_metadata)
-    -- beta.10 no longer has an independent Home "local" section. Local scan
-    -- results feed the unified shelf/device views, so refreshing the old inline
-    -- section would create an unreachable fourth section and, worse, leave the
-    -- visible unified rows stale. Rebuild only from existing caches; this does
-    -- not start a network request.
-    if not self._home_sections then return false end
-    if HomeView.is_shown() and not self:_active_reader_ui() then
-        self:_refresh_home_view(nil,"content")
+function Plugin:_home_apply_local_inline_section()
+    local section=self._home_sections and self._home_sections.device
+    if not section or not self._home_unified_raw then return nil end
+    local home=self:_home_preferences()
+    local books=UnifiedLibrary.local_books(self:_home_local_rows(home,true),self._home_managed_files)
+    local old={}
+    for _,row in ipairs(self._home_unified_raw.device or {}) do old[row.file]=row end
+    for _,row in ipairs(books) do
+        local previous=old[row.file]
+        if previous then
+            row.last_opened=math.max(tonumber(row.last_opened) or 0,tonumber(previous.last_opened) or 0)
+            if tonumber(row.modified_at)==tonumber(previous.modified_at) and not row.cover_path then
+                row.cover_path=previous.cover_path
+                row.home_cover_path=previous.home_cover_path
+            end
+        end
     end
-    return true
+    local all={}
+    for _,row in ipairs(self._home_unified_all or {}) do
+        if not old[row.file] or UnifiedLibrary.canonical_source(row)~="local" then all[#all+1]=row end
+    end
+    for _,row in ipairs(books) do all[#all+1]=row end
+    self._home_unified_all=all
+    self._home_unified_raw.device=books
+    section.rows=UnifiedLibrary.apply(books,home.library_filters.device,"device")
+    section.count=#section.rows
+    section.empty=self:_home_local_empty_text(section.count)
+    self:_home_bump_section_revision("device")
+    self:_home_rebuild_row_indexes()
+
+    if self._home_active_section=="device" and HomeView.is_shown() and not self:_active_reader_ui() then
+        if self:_home_background_blocked() or self:_home_modal_surface_active() then
+            self:_home_defer_refresh_kind("section")
+            self:_home_resume_visible_work_after_idle()
+        else
+            self:_home_apply_section("device")
+            self:_home_resume_visible_work_after_idle()
+        end
+    end
+    return section.count
 end
 
 function Plugin:_home_ensure_local_inline_loaded(force,user_requested)
@@ -8456,11 +8562,12 @@ function Plugin:_home_ensure_local_inline_loaded(force,user_requested)
         if self._home_local_inline_path~=root then return end
         self._home_local_inline_loading=false
         self._home_local_inline_path=nil
-        if self._home_sections and scanned~=false then self:_home_apply_local_inline_section(true) end
+        if LocalLibrary.normalize(self:_home_root())~=root then return end
+        local count=self._home_sections and self:_home_apply_local_inline_section()
         if user_requested==true then
             local message=scan_error and ("本地书库暂不可读："..scan_error)
-                or ("本地书库已刷新 · "..#(snapshot.books or {}).." 本"
-                    ..(snapshot.partial and " · 部分目录暂不可读" or ""))
+                or (count and ("本地书库已刷新 · "..count.." 本") or "本地书库已刷新")
+            if not scan_error and snapshot.partial then message=message.." · 部分目录暂不可读" end
             self:toast(message,2.5)
         end
     end,true,nil)
@@ -8939,7 +9046,7 @@ function Plugin:_home_shelf_empty_text(state)
     return tostring(UnifiedLibrary.source_labels()[state.source] or "书架").."还没有内容"
 end
 
-function Plugin:_home_local_empty_text()
+function Plugin:_home_local_empty_text(count)
     local root=LocalLibrary.normalize(self:_home_root())
     if root=="" then return "还未选择本地书籍文件夹" end
     if lfs.attributes(root,"mode")~="directory" then return "所选文件夹暂不可访问" end
@@ -8947,7 +9054,25 @@ function Plugin:_home_local_empty_text()
     if self._home_local_scan_error and self._home_local_scan_error.path==root then return self._home_local_scan_error.message end
     local snapshot=self:_home_local_tree_cache().dirs[root]
     self._home_local_index_partial=type(snapshot)=="table" and snapshot.partial==true
+    if (tonumber(count) or 0)>0 then return nil end
     if self._home_local_inline_loading then return "正在扫描本地书库…" end
+    if type(snapshot)=="table" then
+        local sources={}
+        local known=self._home_managed_files
+        local index=self:_home_local_source_index()
+        for _,row in ipairs(snapshot.books or {}) do
+            local path=LocalLibrary.normalize(row.file)
+            local source=UnifiedLibrary.managed_source(known,path)
+            if not source and index.paths[path] then source="weread" end
+            if source then sources[source]=true end
+        end
+        local labels=UnifiedLibrary.source_labels()
+        local where={}
+        for _,source in ipairs({"weread","wechat_mp","fanqie","zlibrary"}) do
+            if sources[source] then where[#where+1]=labels[source] end
+        end
+        if #where>0 then return "没有本地导入的书。已识别的下载可在"..table.concat(where,"、").."查看。" end
+    end
     return "所选文件夹内没有可显示的书籍"
 end
 
@@ -8981,7 +9106,7 @@ function Plugin:_home_unified_sections(account_rows,generated_rows,local_rows,mp
     local recent=UnifiedLibrary.apply(data.recent,recent_state,"recent")
     return {
         shelf={title="书架",rows=shelf,count=#shelf,empty=self:_home_shelf_empty_text(shelf_state)},
-        device={title="本地导入",rows=device,count=#device,empty=self:_home_local_empty_text()},
+        device={title="本地书库",rows=device,count=#device,empty=self:_home_local_empty_text(#device)},
         recent={title="最近",rows=recent,count=#recent,empty="这个书源还没有最近阅读记录"},
     }
 end
@@ -8992,7 +9117,7 @@ function Plugin:_home_unified_section_title(section)
     local state=self:_home_library_filter_state(section)
     local label=UnifiedLibrary.source_labels()[state.source] or "书架"
     if section=="device" then
-        label="本地导入"
+        label="本地书库"
         local root=self:_home_root()
         local issue=self._home_local_scan_error
         if root~="" and (lfs.attributes(root,"mode")~="directory" or (issue and issue.path==root)) then
@@ -11321,7 +11446,7 @@ function Plugin:_home_update_local_cache(filepath,metadata)
 end
 
 function Plugin:_home_update_miuread_metadata(filepath,metadata)
-    local book,record=self.store:identify_file(filepath,true)
+    local book,record=self.store:recover_miuread_file(filepath,true)
     if type(book)~="table" then return false end
     local changed=LocalMetadata.merge(book,metadata)
     if type(record)=="table" and LocalMetadata.merge(record,metadata) then changed=true end
@@ -14070,6 +14195,7 @@ function Plugin:_refresh_reader_toolbar_state_cache(page)
             end
         end
     end
+    if current and self:_reader_session_is_weread() then self:_bind_public_comment_chapter(current) end
     cache.updated_at=os.time()
     local chapter_ms=math.floor((os.clock()-chapter_started)*1000+.5)
     local total_ms=math.floor((os.clock()-started)*1000+.5)
@@ -14877,11 +15003,13 @@ end
 function Plugin:_reader_translation_candidate()
     local current=self.sync and self.sync.current
     local book_id=U.trim(tostring(current and current.book and (current.book.book_id or current.book.bookId) or ""))
+    local path=tostring(self:_current_document_path() or ""):lower()
     -- Translation capability is server-authoritative.  Uploaded CB_ books and
     -- ordinary numeric WeRead books share the same UI entry; local translated
     -- content can always be displayed, while generation is attempted only when
     -- the user explicitly selects bilingual/translation mode.
     return self:_reader_session_is_weread() and self:_reader_is_reflowable() and book_id~=""
+        and path:match("%.epub$")~=nil
 end
 
 function Plugin:_reader_translation_profile()
@@ -15184,7 +15312,364 @@ function Plugin:_reader_translation_current_uid()
     return tostring(position and position.chapter_uid or map[1] and (map[1].uid or map[1].chapterUid) or ""),current
 end
 
-function Plugin:_request_reader_translation_mode(mode,download_ahead,batch_override)
+function Plugin:_reader_chinese_simplified()
+    local settings=self.ui and self.ui.doc_settings
+    if settings then return settings:readSetting("miuread_chinese_simplified") end
+end
+
+function Plugin:_reader_chinese_css()
+    local simplified=self:_reader_chinese_simplified()
+    if simplified==nil then return nil end
+    local profile=self:_reader_translation_profile()
+    local cached=self._reader_translation_cache
+    if cached and cached.chinese_mode==simplified then return cached.chinese_css end
+    local css=require("miuread.translation").chinese_css(profile,simplified)
+    if cached then
+        cached.chinese_mode=simplified
+        cached.chinese_css=css
+    end
+    return css
+end
+
+function Plugin:_toggle_reader_chinese()
+    local ui=self.ui
+    local settings=ui and ui.doc_settings
+    local st=ui and ui.styletweak
+    if not (settings and st and type(ui.handleEvent)=="function") then return false end
+    local translation=require("miuread.translation")
+    local profile=self:_reader_translation_profile()
+    if not translation.has_chinese_pair(profile,self:_reader_translation_current_uid()) then
+        return self:_show_reader_chinese_excerpt()
+    end
+    if not self:_install_marks_getCssText_wrapper(st) then return false end
+    local previous=self:_reader_chinese_simplified()
+    local simplified=not previous
+    local xp=ui.rolling and ui.rolling.xpointer
+    local target,paragraph=translation.remap_chinese_xpointer(profile,xp,simplified)
+    settings:saveSetting("miuread_chinese_simplified",simplified)
+    local ok,err=pcall(ui.handleEvent,ui,Event:new("ApplyStyleSheet"))
+    if not ok then
+        settings:saveSetting("miuread_chinese_simplified",previous)
+        pcall(ui.handleEvent,ui,Event:new("ApplyStyleSheet"))
+        logger.warn("[MiuRead][Translation] Chinese display change failed",tostring(err))
+        self:toast("暂时无法切换简繁正文",2)
+        return false
+    end
+    if target and self.ui==ui and ui.document and type(ui.document.isXPointerInDocument)=="function" then
+        local valid,in_document=pcall(ui.document.isXPointerInDocument,ui.document,target)
+        if (not valid or not in_document) and paragraph then
+            target=paragraph
+            valid,in_document=pcall(ui.document.isXPointerInDocument,ui.document,target)
+        end
+        if valid and in_document then pcall(ui.handleEvent,ui,Event:new("GotoXPointer",target)) end
+    end
+    self:toast(simplified and "简体" or "繁体",1.5)
+    return true
+end
+
+function Plugin:_reader_offline_chinese_path()
+    if Device.model~="KindleVoyage" or not self:_reader_session_is_local()
+        or not self:_reader_is_reflowable() or type(self.ui.reloadDocument)~="function" then return nil end
+    local path=normalized_reader_file(self:_current_document_path())
+    local offline=require("miuread.offline_chinese")
+    local engine=offline.engine(ROOT,Device)
+    if path and engine and offline.supported(path) then return path,engine end
+end
+
+function Plugin:_reload_reader_offline_chinese(path,view)
+    local offline=require("miuread.offline_chinese")
+    local ui=self.ui
+    local document=ui and ui.document
+    local meta=document and getmetatable(document)
+    if not (meta and offline.install(meta.__index)) then
+        if view then os.remove(view.file) end
+        self:toast("暂时无法切换简繁正文",2)
+        return false
+    end
+    local selected=false
+    local ok,err=pcall(ui.reloadDocument,ui,function(file)
+        if file~=path then return end
+        local registry=require("document/documentregistry")
+        if (registry:getReferenceCount(file) or 0)>0 then return end
+        local previous=offline.select(view)
+        if previous then os.remove(previous.file) end
+        selected=true
+    end,true,function(fresh)
+        local loaded=fresh.document and fresh.document._miuread_offline_chinese_mode
+        if selected and loaded==(view and view.mode) then
+            local label=not view and "原文" or (view.mode=="t2s" and "简体" or "繁体")
+            self:toast(label,1.5)
+        else
+            if view and not selected then os.remove(view.file) end
+            self:toast("暂时无法切换简繁正文",2)
+        end
+    end)
+    if ok then return true end
+    if view then
+        if selected then offline.release_other(nil) else os.remove(view.file) end
+    end
+    logger.warn("[MiuRead][Translation] Offline Chinese reload failed",tostring(err))
+    self:toast("暂时无法切换简繁正文",2)
+    return false
+end
+
+function Plugin:_toggle_reader_offline_chinese(restore)
+    local path,engine=self:_reader_offline_chinese_path()
+    if not path then return false end
+    local offline=require("miuread.offline_chinese")
+    local view=offline.view(path)
+    local worker=self._offline_chinese_worker
+    if worker and worker:busy() then
+        self:toast("正在切换简繁正文",1.5)
+        return false
+    end
+    if restore then
+        if view then return self:_reload_reader_offline_chinese(path,nil) end
+        return false
+    end
+    worker=worker or Async:new(self.store,{disable_fallback=true,poll_interval=.35})
+    self._offline_chinese_worker=worker
+    local document=self.ui.document
+    local mode=view and view.mode=="s2t" and "t2s" or "s2t"
+    local target=self.store.temp_dir.."/zh-view-"..os.time().."-"..math.random(10000,99999)
+        .."."..path:lower():match("%.([a-z]+)$")
+    local work=target..".work"
+    local started=worker:run("offline-chinese",function()
+        offline.clear_abandoned(self.store.temp_dir)
+        local converted=offline.build(path,mode,engine,work,target)
+        if not converted.changed and not view then
+            return offline.build(path,"t2s",engine,work,target)
+        end
+        return converted
+    end,function(result)
+        if not (result and result.ok) then U.remove_tree(work); os.remove(target) end
+        if not (self.ui and self.ui.document==document and self:_reader_offline_chinese_path()==path)
+            or reader_close_active() then
+            os.remove(target)
+            return
+        end
+        if not (result and result.ok and result.value) then
+            local reason=tostring(result and result.error or ""):gsub("^.-:%d+: ","")
+            logger.warn("[MiuRead][Translation] Offline Chinese conversion failed",reason)
+            self:toast(reason:find("[\228-\233]") and U.first_line(reason,48) or "暂时无法切换简繁正文",2)
+            return
+        end
+        if result.value.changed then
+            self:_reload_reader_offline_chinese(path,result.value)
+        elseif view then
+            self:_reload_reader_offline_chinese(path,nil)
+        else
+            self:toast("本书没有可转换的简繁文字",2)
+        end
+    end,120)
+    self:toast(started and "正在切换简繁正文" or "暂时无法切换简繁正文",2)
+    return started
+end
+
+local function reader_chapter_has_translation(profile,uid)
+    if not uid or uid=="" then return false end
+    for _,chapter in ipairs(profile and profile.chapters or {}) do
+        if chapter.chapter_uid==uid and chapter.blocks>0 then return true end
+    end
+    return false
+end
+
+function Plugin:_reader_excerpt_snapshot()
+    local document=self.ui and self.ui.document
+    local excerpt=require("miuread.reader_excerpt")
+    local text=excerpt.page(self.ui,Device.screen)
+    if not text then
+        self:toast("当前页没有可读取的正文",2)
+        return nil
+    end
+    local page=type(document.getXPointer)=="function" and document:getXPointer()
+    return {document=document,page=page,text=text,network_context=self:_interactive_network_context()}
+end
+
+function Plugin:_reader_excerpt_valid(snapshot)
+    if not (snapshot and self.ui and self.ui.document==snapshot.document)
+        or reader_close_active() or not self:_interactive_network_context_valid(snapshot.network_context) then
+        return false
+    end
+    return not snapshot.page or self.ui.document:getXPointer()==snapshot.page
+end
+
+function Plugin:_reader_excerpt_job(label,task,callback)
+    local worker=self._reader_excerpt_worker or Async:new(self.store,{disable_fallback=true,poll_interval=.3})
+    self._reader_excerpt_worker=worker
+    if worker:busy() then
+        self:toast("当前页正在处理",2)
+        return false
+    end
+    local started=worker:run(label,task,callback,24)
+    if not started then self:toast("暂时无法启动后台处理",2) end
+    return started
+end
+
+function Plugin:_show_reader_chinese_excerpt(snapshot,mode)
+    local offline=require("miuread.offline_chinese")
+    local engine=offline.engine(ROOT,Device)
+    if not engine then
+        self:toast("本章没有官方简繁正文，此设备暂不支持离线预览",2)
+        return false
+    end
+    snapshot=snapshot or self:_reader_excerpt_snapshot()
+    if not self:_reader_excerpt_valid(snapshot) then return false end
+    local text=snapshot.text
+    local temp=self.store.temp_dir.."/zh-excerpt-"..os.time().."-"..math.random(10000,99999)
+    return self:_reader_excerpt_job("offline-chinese-excerpt",function()
+        local wanted=mode or "s2t"
+        local value=offline.convert_excerpt(text,wanted,engine,temp)
+        if not mode and value==text then
+            wanted="t2s"
+            value=offline.convert_excerpt(text,wanted,engine,temp)
+        end
+        return {text=value,mode=wanted}
+    end,function(result)
+        os.remove(temp)
+        os.remove(temp..".out")
+        if not self:_reader_excerpt_valid(snapshot) then return end
+        if not (result and result.ok and result.value) then
+            self:toast("暂时无法转换本页简繁",2)
+            return
+        end
+        local converted=result.value
+        if not mode and converted.text==text then
+            self:toast("本页没有可转换的简繁文字",2)
+            return
+        end
+        local viewer
+        local opposite=converted.mode=="s2t" and "t2s" or "s2t"
+        viewer=require("ui/widget/textviewer"):new{
+            modal=true,title=converted.mode=="s2t" and "本页繁体" or "本页简体",text=converted.text,
+            buttons_table={{{text=opposite=="t2s" and "简体" or "繁体",callback=function()
+                UIManager:close(viewer)
+                self:_show_reader_chinese_excerpt(snapshot,opposite)
+            end},{text="返回正文",callback=function() UIManager:close(viewer) end}}},
+        }
+        UIManager:show(viewer)
+    end)
+end
+
+function Plugin:_show_reader_external_translation(snapshot,index)
+    local excerpt=require("miuread.reader_excerpt")
+    if not snapshot then
+        snapshot=self:_reader_excerpt_snapshot()
+        if not snapshot then return false end
+        snapshot.segments=excerpt.segments(snapshot.text)
+        snapshot.language=excerpt.language(self.store:get("reader_mymemory_language"))
+            or excerpt.source_language(snapshot.document)
+        snapshot.translations={}
+    end
+    if not self:_reader_excerpt_valid(snapshot) or #snapshot.segments==0 then return false end
+    index=index or 1
+    local function display(translated,auto_translate)
+        local viewer
+        local function send()
+            if not self:_reader_excerpt_valid(snapshot) then return end
+            if not self:is_online() then self:toast("联网后可翻译本段",2);display();return end
+            local text,language=snapshot.segments[index],snapshot.language
+            local started=self:_reader_excerpt_job("mymemory-translation",function()
+                return excerpt.translate(Http:new(self.store),text,language)
+            end,function(result)
+                if not self:_reader_excerpt_valid(snapshot) then return end
+                local value=result and result.ok and result.value
+                if value and value.text then
+                    snapshot.translations[index]=require("util").htmlEntitiesToUtf8(value.text)
+                    display(snapshot.translations[index])
+                else
+                    local messages={quota="MyMemory 的免费额度已用完",language="该语言暂不可用，可更改原文语言"}
+                    self:toast(messages[value and value.error] or "本段暂未取得译文，请稍后重试",3)
+                    display()
+                end
+            end)
+            if started then self:toast("正在翻译本段",2) else display() end
+        end
+        if not translated and auto_translate and self.store:get("reader_mymemory_agreed",false) then
+            return send()
+        end
+        local function open_segment(target)
+            UIManager:close(viewer)
+            self:_show_reader_external_translation(snapshot,target)
+        end
+        local function choose_language()
+            UIManager:close(viewer)
+            local prompt
+            prompt=InputDialog:new{title="原文语言",input=snapshot.language,
+                description="输入语言代码，如 en（英语）、ja（日语）、fr（法语）",
+                buttons={{{text="取消",callback=function() UIManager:close(prompt);display(translated) end},
+                    {text="使用",callback=function()
+                        local chosen=excerpt.language(prompt:getInputText())
+                        if not chosen or chosen:match("^zh") then self:toast("请输入外文语言代码",2); return end
+                        UIManager:close(prompt)
+                        self.store:set("reader_mymemory_language",chosen)
+                        snapshot.language=chosen
+                        snapshot.translations={}
+                        display(nil,true)
+                    end}}}}
+            UIManager:show(prompt)
+            prompt:onShowKeyboard()
+        end
+        local controls={{text="译上一段",enabled=index>1,callback=function() open_segment(index-1) end},
+            {text="译下一段",enabled=index<#snapshot.segments,callback=function() open_segment(index+1) end}}
+        local actions={{text="原文语言 · "..snapshot.language,callback=choose_language},
+            {text="返回正文",callback=function() UIManager:close(viewer) end}}
+        if not translated then
+            table.insert(actions,1,{text="翻译",callback=function()
+                UIManager:close(viewer)
+                if self.store:get("reader_mymemory_agreed",false) then send(); return end
+                UIManager:show(ConfirmBox:new{
+                    text="在线翻译由 MyMemory 提供，服务可能保留原文。授权后，点「双语」或切换段落时会发送当前选中的一段。",
+                    ok_text="发送并翻译",cancel_text="返回",
+                    ok_callback=function() self.store:set("reader_mymemory_agreed",true);send() end,
+                    cancel_callback=function() if self:_reader_excerpt_valid(snapshot) then display() end end,
+                })
+            end})
+        end
+        local text=snapshot.segments[index]
+        if translated then text="原文\n"..text.."\n\n译文\n"..translated end
+        viewer=require("ui/widget/textviewer"):new{modal=true,
+            title=string.format("本页双语 · %d/%d",index,#snapshot.segments),text=text,
+            buttons_table={controls,actions}}
+        UIManager:show(viewer)
+    end
+    display(snapshot.translations[index],true)
+    return true
+end
+
+function Plugin:_reader_quick_bilingual()
+    if not self:_reader_translation_candidate() then return self:_show_reader_external_translation() end
+    local profile=self:_reader_translation_profile()
+    local uid=self:_reader_translation_current_uid()
+    if self:_reader_bilingual_active() then return self:_request_reader_translation_mode("original",false,1,true) end
+    if reader_chapter_has_translation(profile,uid) then return self:_request_reader_translation_mode("bilingual",false,1,true) end
+    if not self:is_online() then self:toast("联网后可检查官方译文或翻译本页",2); return false end
+    local document=self.ui.document
+    local snapshot={document=document,page=type(document.getXPointer)=="function" and document:getXPointer(),
+        network_context=self:_interactive_network_context()}
+    local started=self:_reader_excerpt_job("weread-translation-membership",function()
+        local member=require("miuread.eink_client").new(Http:new(self.store),self.store):translation_member_summary()
+        local paid=member.isPaying
+        return {paid=paid==true or paid==1 or paid=="1" or paid=="true"}
+    end,function(result)
+        if not self:_reader_excerpt_valid(snapshot) then return end
+        if result and result.ok and result.value and result.value.paid and uid==self:_reader_translation_current_uid() then
+            self:_request_reader_translation_mode("bilingual",false,1,true,true)
+        else
+            self:_show_reader_external_translation()
+        end
+    end)
+    if started then self:toast("正在检查官方译文",2) end
+    return started
+end
+
+function Plugin:_reader_bilingual_active()
+    local mode=self:_reader_typography_pending_value("translation_mode") or self:_reader_translation_mode()
+    if mode~="bilingual" then return false end
+    return reader_chapter_has_translation(self:_reader_translation_profile(),self:_reader_translation_current_uid())
+end
+
+function Plugin:_request_reader_translation_mode(mode,download_ahead,batch_override,apply_ready,offer_excerpt)
     mode=require("miuread.translation").normalize_mode(mode)
     local profile=self:_reader_translation_profile()
     local uid,current=self:_reader_translation_current_uid()
@@ -15203,17 +15688,12 @@ function Plugin:_request_reader_translation_mode(mode,download_ahead,batch_overr
         self:toast("外文翻译 · 原文",1.5)
         return true
     end
-    for _,chapter in ipairs(profile and profile.chapters or {}) do
-        if not download_ahead and chapter.chapter_uid==uid and chapter.blocks>0 then
-            return self:_reader_queue_typography("translation_mode",mode)
-        end
+    if not download_ahead and reader_chapter_has_translation(profile,uid) then
+        return self:_reader_queue_typography("translation_mode",mode)
     end
     if not current or not current.book or not current.record or uid=="" then
         self:info("暂时无法确定当前章节，原文可以继续阅读。请重新打开本书后再试。")
         return false
-    end
-    if not download_ahead and self.ui and self.ui.doc_settings then
-        self.ui.doc_settings:saveSetting("miuread_translation_mode",mode)
     end
     if self.download_task and self.download_task:busy() then
         local context=self:_reader_translation_context(profile,current)
@@ -15227,31 +15707,34 @@ function Plugin:_request_reader_translation_mode(mode,download_ahead,batch_overr
     local kind=current.variant or current.record.variant
     local record=self:_reader_translation_record(current)
     if record.pending_install and U.file_exists(record.pending_file) then
-        local pending=require("miuread.translation").inspect(record.pending_file)
-        if not download_ahead and mode=="translation" and pending then
-            local status=require("miuread.translation").translation_only_status(pending)
-            if not status.available then
-                if settings then settings:saveSetting("miuread_translation_mode",previous_mode) end
-                self:_show_reader_translation_only_help(status)
+        local inspected,pending=pcall(require("miuread.translation").inspect,record.pending_file)
+        if inspected and pending and tostring(pending.book_id)==tostring(book_id)
+            and reader_chapter_has_translation(pending,uid) then
+            if not download_ahead and mode=="translation" then
+                local status=require("miuread.translation").translation_only_status(pending)
+                if not status.available then self:_show_reader_translation_only_help(status); return false end
+            end
+            local updated=U.copy(record)
+            updated.translation_mode=mode
+            updated.translation_follow_display=true
+            if updated.chapter_uid then self.store:save_chapter_variant(book_id,updated.chapter_uid,kind,updated)
+            else self.store:save_variant(book_id,kind,updated) end
+            if not download_ahead and settings then settings:saveSetting("miuread_translation_mode",mode) end
+            if apply_ready and not self:_apply_reader_translation_update() then
+                if self.ui and self.ui.doc_settings==settings and settings then
+                    settings:saveSetting("miuread_translation_mode",previous_mode)
+                end
                 return false
             end
-        end
-        for _,chapter in ipairs(pending and pending.chapters or {}) do
-            if tostring(pending.book_id)==tostring(book_id) and chapter.chapter_uid==uid and chapter.blocks>0 then
-                local updated=U.copy(record)
-                updated.translation_mode=mode
-                updated.translation_follow_display=true
-                if updated.chapter_uid then self.store:save_chapter_variant(book_id,updated.chapter_uid,kind,updated)
-                else self.store:save_variant(book_id,kind,updated) end
-                self:status_toast("外文翻译","译文已就绪，可在翻译设置中应用",3)
-                return true
-            end
+            if not apply_ready then self:status_toast("外文翻译","译文已就绪，可直接点「双语」应用",3) end
+            return true
         end
         self:info("已有新版本等待安装。请先关闭本书，等待安装完成后再生成其他章节译文。")
         return false
     end
     local options=BookIntegrity.repair_options(record)
     options.generate_translation_uid=uid
+    options.offer_excerpt=offer_excerpt==true
     options.translation_mode=mode
     options.translation_batch_size=require("miuread.translation_generation").normalize_batch_size(batch_override)
     options.translation_follow_display=true
@@ -15273,7 +15756,7 @@ function Plugin:_request_reader_translation_mode(mode,download_ahead,batch_overr
     end
     local book={bookId=current.book.book_id or current.book.bookId,title=current.book.title,author=current.book.author,
         cover=current.book.cover,version=current.book.version}
-    return self:download(book,options,false,function(record,was_background)
+    local started=self:download(book,options,false,function(record)
         if not record then return end
         self._reader_translation_cache=nil
         local summary=record.translation_batch_summary
@@ -15282,12 +15765,14 @@ function Plugin:_request_reader_translation_mode(mode,download_ahead,batch_overr
             message="已下载 "..summary.available.." / "..summary.total.." 章译文，剩余章节可稍后继续"
         end
         if record.pending_install then
-            message=message.."，可在翻译设置中应用"
+            message=message.."，可直接点「双语」应用"
         else
             message=message.."，可离线阅读"
         end
         self:status_toast("外文翻译",message,4)
     end,true)
+    if started and not download_ahead and settings then settings:saveSetting("miuread_translation_mode",mode) end
+    return started
 end
 
 function Plugin:_install_marks_getCssText_wrapper(st)
@@ -15301,6 +15786,8 @@ function Plugin:_install_marks_getCssText_wrapper(st)
         if extra~=nil then base=(base and base~="" and base.."\n" or "")..extra end
         local translation=self:_reader_translation_css()
         if translation~=nil then base=(base and base~="" and base.."\n" or "")..translation end
+        local chinese=self:_reader_chinese_css()
+        if chinese~=nil then base=(base and base~="" and base.."\n" or "")..chinese end
         return base
     end
     return true
@@ -15454,10 +15941,12 @@ end
 -- Chapter downloads are explicit. In-text reading loads marks or one
 -- selected range without downloading the rest of the chapter's comments.
 function Plugin:_reader_comment_status_label(scope)
-    scope=scope or self:_current_thought_favorite_scope()
+    scope=scope or self:_public_comment_scope()
     if scope.book_id=="" or scope.chapter_uid=="" then return "无法识别当前章节" end
     local status=self.comment_sync:status(scope.book_id,scope.chapter_uid)
     if not status.has_cache then
+        local marks=self.comment_sync:load_marks(scope.book_id,scope.chapter_uid)
+        if marks then return #marks.underlines>0 and "已缓存段落标记" or "暂无公开评论标记" end
         return status.status=="error" and "上次获取失败 · 尚无缓存" or "尚未获取"
     end
     if status.status=="error" and status.has_cache then return "本地评论可用" end
@@ -15469,7 +15958,7 @@ function Plugin:_reader_comment_status_label(scope)
 end
 
 function Plugin:_show_current_chapter_comments(scope,back_callback)
-    scope=scope or self:_current_thought_favorite_scope()
+    scope=scope or self:_public_comment_scope()
     if scope.book_id=="" or scope.chapter_uid=="" then
         self:info("当前章节无法识别，不能读取对应评论缓存。")
         return false
@@ -15519,13 +16008,15 @@ function Plugin:_show_current_chapter_comments(scope,back_callback)
 end
 
 function Plugin:_fetch_current_chapter_comments(force,return_to_comments)
-    local scope=self:_current_thought_favorite_scope()
+    local scope=self:_public_comment_scope()
     if scope.book_id=="" or scope.chapter_uid=="" then
         self:info("请先打开觅阅下载的微信读书章节，确认章节信息可识别后再获取评论。")
         return false
     end
     local old=self.comment_sync:status(scope.book_id,scope.chapter_uid)
     if old.has_cache and not force and (old.status=="cached" or old.status=="empty") then
+        local saved,err=require("miuread.public_comment_cache").track(self.store,scope.book_id,scope.chapter_uid,true)
+        if not saved then self:info("无法保留本章评论缓存："..tostring(err));return false end
         self:toast("本章评论已保存在本地，可在评论菜单查看",2)
         return true
     end
@@ -15537,7 +16028,7 @@ function Plugin:_fetch_current_chapter_comments(force,return_to_comments)
 end
 
 function Plugin:_offer_current_chapter_comments()
-    local scope=self:_current_thought_favorite_scope()
+    local scope=self:_public_comment_scope()
     if scope.book_id=="" or scope.chapter_uid=="" then return false end
     local status=self.comment_sync:status(scope.book_id,scope.chapter_uid)
     if status.has_cache then return false end
@@ -15689,6 +16180,7 @@ function Plugin:_comment_range_next(runtime)
         runtime.paused=true
         self:_comment_range_state(runtime,needs_retry and "可重试未完成章节" or "所选章节已缓存")
         self:_refresh_current_comment_overlay(true)
+        self:_schedule_next_comment_preload(3)
         self:_sync_notice(needs_retry and "comments_failed" or "comments_done")
         return
     end
@@ -15724,11 +16216,18 @@ function Plugin:_comment_range_next(runtime)
     local status=self.comment_sync:status(book_id,uid)
     local force=runtime.job.refresh and not chapter.resume_partial
     if not force and status.has_cache and (status.status=="cached" or status.status=="empty") then
-        finish("reused",status.comments,"沿用本章缓存")
+        local saved,err=require("miuread.public_comment_cache").track(self.store,book_id,uid,true)
+        if saved then finish("reused",status.comments,"沿用本章缓存")
+        else finish("failed",status.comments,"无法保留本章评论缓存："..tostring(err),1) end
         return
     end
     if self:_network_radio_hint()==false or not self:is_online() then
         self:_pause_comment_range_task("网络不可用，联网后可继续")
+        return
+    end
+    local retained,retain_error=require("miuread.public_comment_cache").track(self.store,book_id,uid,true)
+    if not retained then
+        finish("failed",status.comments,"无法保存评论缓存状态："..tostring(retain_error),1)
         return
     end
     self:_comment_range_state(runtime,"正在获取 "..U.utf8_truncate(chapter.title,22,"…"))
@@ -15835,9 +16334,9 @@ function Plugin:_comment_chapter_list_menu(book,rows,title,callback,start,on_bac
     return show_page(1)
 end
 
-function Plugin:_choose_comment_range(force,back_callback)
+function Plugin:_choose_comment_range(force,back_callback,whole)
     if not self:_thoughts_enabled() then return self:info("请先开启「阅读评论」。") end
-    local scope=self:_current_thought_favorite_scope()
+    local scope=self:_public_comment_scope()
     if scope.book_id=="" then
         self:info("请先打开觅阅书籍，再选择评论章节范围。")
         return false
@@ -15853,7 +16352,8 @@ function Plugin:_choose_comment_range(force,back_callback)
                 first=i;break
             end
         end
-        local last=math.min(#rows,first+9)
+        local last=whole and #rows or math.min(#rows,first+9)
+        if whole then first=1 end
         local refresh_existing=force==true
         local show_editor
         local function choose_boundary(which)
@@ -15905,7 +16405,7 @@ function Plugin:_choose_comment_range(force,back_callback)
     end,{context=context,status_text="正在后台读取评论目录…"})
 end
 
--- Low-priority, opt-in next-chapter comment cache warming. No reader-thread network.
+-- Low-priority next-chapter marks. Review bodies are fetched on demand.
 function Plugin:_cancel_next_comment_preload(reason)
     if self._next_comment_preload_task then
         UIManager:unschedule(self._next_comment_preload_task)
@@ -15918,7 +16418,7 @@ end
 
 function Plugin:_schedule_next_comment_preload(delay,attempt)
     if not self:_thoughts_enabled()
-        or (self.store:preferences().sync or {}).comment_auto_preload~=true then return false end
+        or not require("miuread.comment_reading").preload_enabled(self.store:preferences()) then return false end
     if self._next_comment_preload_task then UIManager:unschedule(self._next_comment_preload_task) end
     local session=tonumber(HOME_SESSION.reader_session_generation or 0) or 0
     attempt=math.max(0,tonumber(attempt) or 0)
@@ -15926,10 +16426,16 @@ function Plugin:_schedule_next_comment_preload(delay,attempt)
     task=function()
         if self._next_comment_preload_task~=task then return end
         self._next_comment_preload_task=nil
-        if tonumber(HOME_SESSION.reader_session_generation or 0)~=session
-            or not self:_reader_session_is_weread() or not self:_thoughts_enabled() then return end
+        if tonumber(HOME_SESSION.reader_session_generation or 0)~=session or reader_close_active()
+            or not self:_reader_session_is_weread() or not self:_thoughts_enabled()
+            or not self:logged_in() or self._miuread_suspended or HOME_SESSION.suspended then return end
+        local download=self:_download_state()
         if (self._comment_range_task and not self._comment_range_task.paused) or self._next_comment_preload
             or self._current_comment_marks or self._current_comment_marks_timer
+            or HOME_SESSION.public_comment_cleanup_active
+            or self:_chapter_load_active() or download.status=="active" or download.status=="prefetch"
+            or (self.download_task and self.download_task:busy())
+            or (self.interactive_network_async and self.interactive_network_async:busy())
             or not self:_reader_background_idle() then
             -- Bounded retry: no persistent timer, no work while sleeping.
             if attempt<2 and self._miuread_suspended~=true and HOME_SESSION.suspended~=true then
@@ -15938,42 +16444,49 @@ function Plugin:_schedule_next_comment_preload(delay,attempt)
             return
         end
         if not self:is_online() then return end -- re-armed by onNetworkConnected
-        local ctx=self:_chapter_navigation_context(false)
-        if not (ctx and ctx.state=="NEXT" and ctx.catalog_complete==true) then return end
-        local book_id,uid=tostring(ctx.book_id or ""),tostring(ctx.next_uid or "")
-        if book_id=="" or uid=="" then return end
-        local status=self.comment_sync:status(book_id,uid)
-        if status.has_cache and (status.status=="cached" or status.status=="empty") then return end
+        local scope=self:_public_comment_scope()
+        if scope.chapter_uid=="" then return end
+        local book_id,uid,title=scope.book_id,nil,nil
+        if tostring(scope.record.chapter_uid or "")~="" and scope.record.partial_range~=true then
+            local ctx=self:_chapter_navigation_context(false)
+            if ctx and ctx.state=="NEXT" and ctx.catalog_complete==true then uid,title=ctx.next_uid,ctx.next_title end
+        else
+            -- A complete local file already has the official chapter order.
+            -- A partial file may use the verified complete catalog from Sync.
+            local catalog=scope.record.catalog_complete==true and scope.record.partial_range~=true
+                and scope.record.chapter_map or nil
+            if not catalog and self.sync then
+                local ctx=self.sync:chapter_catalog_context(scope.context)
+                if ctx.catalog_complete and ctx.book_id==book_id then catalog=ctx.chapters end
+            end
+            uid=require("miuread.comment_reading").next_uid(catalog,scope.chapter_uid)
+        end
+        if not uid or uid=="" then return end
+        local target,linked=self:_linked_comment_target(scope,uid,title)
+        if linked then
+            if not target then return end
+            book_id,uid=target.bookId,target.chapterUid
+        end
+        local marks=self.comment_sync:load_marks(book_id,uid)
+        if require("miuread.comment_sync").marks_fresh(marks,linked) then return end
         local async=Async:new(self.store,{disable_fallback=true,poll_interval=.35})
         if not async:available() then return end
         local runtime={async=async,book_id=book_id,uid=uid,session=session}
         self._next_comment_preload=runtime
+        require("miuread.public_comment_cache").track(self.store,book_id,uid)
         local auth=U.copy(self.store:auth())
         local data_dir,temp_dir=self.store.data_dir,self.store.temp_dir
-        local api_mode=require("miuread.api_transport").preference(self.store)
         local started,err=async:run("comment_next_preload",function()
-            local child_store=interactive_child_store(auth,data_dir,temp_dir,api_mode)
-            child_store.cache_books_dir=data_dir.."/books"
-            function child_store:book_cache_path(id)
-                return self.cache_books_dir.."/"..U.id_name(tostring(id or ""))
-            end
-            function child_store:book_dir(id)
-                local path=self:book_cache_path(id);U.mkdir(path);return path
-            end
-            local child_http=Http:new(child_store)
-            local child_reader=Reader:new(child_http,child_store)
-            local child_api=Api:new(child_http,child_store,child_reader):scope()
-            local result,fetch_error=require("miuread.comment_sync"):new(child_api,child_store):fetch(book_id,uid,{force=false})
-            local changed_auth,changed=child_store:snapshot()
-            return {ok=result~=nil,result=result,error=fetch_error,auth=changed_auth,auth_changed=changed}
+            return self:_comment_worker(auth,data_dir,temp_dir,"fetch_marks",book_id,uid,{reference=linked})
         end,function(reply)
             if self._next_comment_preload~=runtime then return end
             self._next_comment_preload=nil
+            if self.store:auth().login_session_id~=auth.login_session_id then return end
             local value=reply and reply.value or nil
             if reply and reply.ok==true and type(value)=="table" and value.auth_changed==true then
                 self:_apply_interactive_auth({auth=value.auth,changed=true})
             end
-            if not (reply and reply.ok==true and value and value.ok==true) then
+            if not (reply and reply.ok==true and value and value.request_ok==true) then
                 logger.warn("[MiuRead][Comments] next preload failed",tostring(value and value.error or reply and reply.error))
             end
         end,180)
@@ -15987,9 +16500,23 @@ function Plugin:_schedule_next_comment_preload(delay,attempt)
     return true
 end
 
+function Plugin:_comment_preload_setting(reopen)
+    local Reading=require("miuread.comment_reading")
+    return {label="自动预载下一章评论",value=Reading.preload_enabled(self.store:preferences()) and "已开启" or "已关闭",
+        arrow=true,callback=function()
+            local prefs=self.store:preferences()
+            prefs.sync=prefs.sync or {}
+            prefs.sync.comment_auto_preload=not Reading.preload_enabled(prefs)
+            self:_save_ui_preferences(prefs,"comment_auto_preload")
+            if prefs.sync.comment_auto_preload then self:_schedule_next_comment_preload(2)
+            else self:_cancel_next_comment_preload("setting disabled") end
+            reopen()
+        end}
+end
+
 function Plugin:_comment_fetch_mode_menu(back_callback)
     local function current()
-        local scope=self:_current_thought_favorite_scope()
+        local scope=self:_public_comment_scope()
         if self._comment_range_task then
             return self:_show_comment_range_progress(self._comment_range_task)
         end
@@ -16004,17 +16531,11 @@ function Plugin:_comment_fetch_mode_menu(back_callback)
         {label="当前章节",value="获取 / 更新",arrow=true,callback=current},
         {label="指定章节范围",value="可选择更新已有评论",arrow=true,
             callback=function() self:_choose_comment_range(false,back_callback) end},
-        {label="自动预载下一章评论",value=((self.store:preferences().sync or {}).comment_auto_preload==true) and "已开启" or "已关闭",
-            arrow=true,callback=function()
-                local prefs=self.store:preferences();prefs.sync=prefs.sync or {}
-                prefs.sync.comment_auto_preload=not (prefs.sync.comment_auto_preload==true)
-                self:_save_ui_preferences(prefs,"comment_auto_preload")
-                if not prefs.sync.comment_auto_preload then self:_cancel_next_comment_preload("setting disabled")
-                else self:_schedule_next_comment_preload(2) end
-                self:_comment_fetch_mode_menu(back_callback)
-            end},
+        {label="整本公开想法",value="默认选择全部章节",arrow=true,
+            callback=function() self:_choose_comment_range(false,back_callback,true) end},
+        self:_comment_preload_setting(function() self:_comment_fetch_mode_menu(back_callback) end),
     }
-    local book_id=self:_current_thought_favorite_scope().book_id
+    local book_id=self:_public_comment_scope().book_id
     local task=self._comment_range_task
     local saved=task and task.job or require("miuread.comment_range_job").load(self.store,book_id)
     if saved then
@@ -16035,6 +16556,21 @@ function Plugin:_local_comment_path()
     local path=tostring(self:_current_document_path() or "")
     if path:lower():match("%.epub$") then return path end
 end
+function Plugin:_comment_binding_key()
+    local path=self:_local_comment_path()
+    if path then return path end
+    if not self:_reader_session_is_weread() or not (self.ui and self.ui.document) then return end
+    path=tostring(self:_current_document_path() or ""):lower()
+    if not (path:match("%.epub$") or path:match("%.txt$")) then return end
+    local context=self:_current_book_record()
+    local book=context and context.book
+    if not book then return end
+    local id=tostring(book.book_id or book.bookId or "")
+    if not id:match("^CB_") then return end
+    local auth=self.store:auth()
+    local account=(auth.account or {}).vid or (auth.cookies or {}).wr_vid
+    return require("miuread.local_book_binding").upload_key(account,id),book
+end
 function Plugin:_local_binding()
     if not self._local_comments_binding then
         self._local_comments_binding=require("miuread.local_book_binding"):new(self.store)
@@ -16042,9 +16578,10 @@ function Plugin:_local_binding()
     return self._local_comments_binding
 end
 function Plugin:_local_comment_entry()
-    local path=self:_local_comment_path()
+    local path,upload=self:_comment_binding_key()
     if not path then return nil end
     local binding=self:_local_binding()
+    if upload then return binding:for_path(path) end
     local attr=lfs.attributes(path) or {}
     local cache=self._local_comments_entry_cache
     if cache and cache.path==path and cache.size==attr.size
@@ -16053,50 +16590,100 @@ function Plugin:_local_comment_entry()
     self._local_comments_entry_cache={path=path,size=attr.size,mtime=attr.modification,entry=entry}
     return entry
 end
-function Plugin:_local_comment_targets()
-    local path=self:_local_comment_path()
-    if not path then return {},nil,nil end
-    local entry=self:_local_comment_entry()
+function Plugin:_comment_binding_chapters(scope)
     local Map=require("miuread.local_chapter_map")
-    local rows=Map.snapshot(self.ui)
-    local index=Map.current_index(self.ui)
-    return Map.targets(entry,rows,index),rows,index
+    if self:_local_comment_path() then return Map.snapshot(self.ui),Map.current_index(self.ui) end
+    scope=scope or self:_public_comment_scope()
+    if not (scope.record and scope.context and scope.context.book) then return {} end
+    local rows,index=Map.upload_rows(scope.record,scope.context.book,scope.chapter_uid)
+    if index and rows[index].title=="" then rows[index].title=scope.chapter_title or "" end
+    return rows,index,scope
+end
+function Plugin:_local_comment_targets(scope)
+    local entry=self:_local_comment_entry()
+    local rows,index=self:_comment_binding_chapters(scope)
+    return require("miuread.local_chapter_map").targets(entry,rows,index),rows,index
+end
+function Plugin:_comment_binding_bounds(scope,rows,index)
+    if not scope then return require("miuread.local_chapter_map").bounds(self.ui,rows,index) end
+    if tostring(scope.record.chapter_uid or "")==scope.chapter_uid and scope.record.partial_range~=true then
+        return {single=true}
+    end
+    return require("miuread.comment_locator").chapterBounds(self.ui,scope.record,scope.chapter_uid)
+end
+function Plugin:_linked_comment_target(scope,wanted_uid,wanted_title)
+    local key,upload=self:_comment_binding_key()
+    if not (key and upload) then return nil,false end
+    local entry=self:_local_binding():for_path(key)
+    if not entry or not next(entry.books) then return nil,false end
+    if scope.book_id~=tostring(upload.book_id or upload.bookId or "") then return nil,true end
+    local rows,index=self:_comment_binding_chapters(scope)
+    wanted_uid=wanted_uid or scope.chapter_uid
+    if wanted_uid~=scope.chapter_uid then
+        index=nil
+        for i,row in ipairs(rows) do if row.key==wanted_uid then index=i;break end end
+        if not index and wanted_title and wanted_title~="" then
+            rows[#rows+1]={key=wanted_uid,title=wanted_title}
+            index=#rows
+        end
+    end
+    return require("miuread.local_chapter_map").targets(entry,rows,index)[1],true
+end
+
+function Plugin:_refresh_comment_binding()
+    self:_cancel_current_comment_marks("comment binding changed")
+    self:_cancel_next_comment_preload("comment binding changed")
+    self._current_comment_marks_last=nil
+    self._local_comments_entry_cache=nil
+    self:_refresh_current_comment_overlay(true)
+    if self:_reader_session_is_weread() then self:_schedule_next_comment_preload(3) end
+    local state=self._comment_reading
+    if state and state.chapter then
+        local scope=self:_public_comment_scope()
+        state.chapter.linked_target=self:_linked_comment_target(scope)
+    end
 end
 function Plugin:_local_comment_enabled()
     local entry=self:_local_comment_entry()
     return entry and next(entry.books or {})~=nil or false
 end
 function Plugin:_local_bind_remote(book)
-    local path=self:_local_comment_path()
+    local path,upload=self:_comment_binding_key()
     if not path then return false end
     local id=tostring(book and (book.bookId or book.book_id) or "")
-    if id=="" then self:info("请选择有效的微信读书书籍") return false end
+    if id=="" or (upload and not id:match("^%d+$")) then
+        self:info("请选择有效的微信读书书城版");return false
+    end
     self:_request_catalog(book,"local-comment-catalog",function(rows)
-        if self:_local_comment_path()~=path then return end
+        if self:_comment_binding_key()~=path then return end
         if #rows==0 then self:info("微信读书未返回有效章节目录，暂不能建立绑定") return end
         local ok,err=self:_local_binding():bind(path,book,rows)
         if not ok then self:info("保存绑定失败："..tostring(err)) return end
         self._local_comments_entry_cache=nil
-        self:_refresh_current_comment_overlay(true)
+        self:_refresh_comment_binding()
         self:toast("已关联《"..tostring(book.title or id).."》("..tostring(#rows).." 章)",3)
         self:_show_reader_comment_center()
-    end,{on_error=function(message) self:info("绑定失败："..tostring(message)) end})
+    end,{eink_only=upload~=nil,on_error=function(message) self:info("绑定失败："..tostring(message)) end})
 end
 function Plugin:_local_book_search(query)
     query=U.trim(tostring(query or ""))
     if query=="" then return end
     if not self:require_login() or not self:is_online() then return end
+    local key,upload=self:_comment_binding_key()
+    if not key then return end
     local auth=U.copy(self.store:auth())
     local data_dir,temp_dir=self.store.data_dir,self.store.temp_dir
     local api_mode=require("miuread.api_transport").preference(self.store)
     self:_run_interactive_network("local-book-search", "local-book-search",function()
         local store=interactive_child_store(auth,data_dir,temp_dir,api_mode)
         local api=Api:new(Http:new(store),store)
+        if upload then api=api:for_channel("eink") end
         local ok,result=pcall(api.search,api,query,0,40)
         local credentials,changed=store:snapshot()
         return {request_ok=ok,data=ok and result or nil,error=not ok and tostring(result) or nil,
             auth=credentials,auth_changed=changed}
     end,function(reply)
+        if self:_comment_binding_key()~=key then return end
         local result=reply and reply.ok==true and reply.value or nil
         if result and result.auth_changed==true then
             self:_apply_interactive_auth{auth=result.auth,changed=true}
@@ -16107,7 +16694,8 @@ function Plugin:_local_book_search(query)
         local items={}
         local function append(raw)
             local book=normalize(raw)
-            if tostring(book.bookId or "")~="" then
+            local id=tostring(book.bookId or "")
+            if id~="" and (not upload or id:match("^%d+$")) then
                 items[#items+1]={label=tostring(book.title or book.bookId),
                     value=tostring(book.author or ""),icon="current-book",callback=function()
                         self:_local_bind_remote(book)
@@ -16125,10 +16713,11 @@ function Plugin:_local_book_search(query)
     end,{status_title="本地 EPUB",status_text="正在搜索微信读书书目…",timeout=40})
 end
 function Plugin:_local_book_search_dialog(manual)
+    local _,upload=self:_comment_binding_key()
     local dialog
     dialog=InputDialog:new{
         title=manual and "输入微信读书 bookId" or "搜索微信读书书籍",
-        input="",buttons={{
+        input=not manual and upload and tostring(upload.title or "") or "",buttons={{
             {text="取消",id="close",callback=function() UIManager:close(dialog) end},
             {text="确认",is_enter_default=true,callback=function()
                 local value=U.trim(dialog:getInputText())
@@ -16143,7 +16732,7 @@ function Plugin:_local_book_search_dialog(manual)
     UIManager:show(dialog);dialog:onShowKeyboard()
 end
 function Plugin:_local_books_menu(back)
-    local path=self:_local_comment_path()
+    local path=self:_comment_binding_key()
     if not path then return false end
     local entry=self:_local_comment_entry()
     local items={}
@@ -16154,8 +16743,10 @@ function Plugin:_local_books_menu(back)
                 UIManager:show(ConfirmBox:new{
                     text="解除《"..tostring(book.title).."》的评论关联？\n已下载的评论缓存不会删除。",
                     ok_text="解除",cancel_text="取消",ok_callback=function()
-                        self:_local_binding():unbind(path,chosen_id)
-                        self:_refresh_current_comment_overlay(true)
+                        if self:_comment_binding_key()~=path then return end
+                        local ok,err=self:_local_binding():unbind(path,chosen_id)
+                        if not ok then self:info("解除关联失败："..tostring(err));return end
+                        self:_refresh_comment_binding()
                         self:_show_reader_comment_center()
                     end,
                 })
@@ -16166,18 +16757,31 @@ function Plugin:_local_books_menu(back)
         on_back=back or function() self:_show_reader_comment_center() end}
 end
 function Plugin:_local_assign_chapter(index,append)
-    local path=self:_local_comment_path()
+    local path,upload=self:_comment_binding_key()
     local entry=self:_local_comment_entry()
     if not path or not entry then return false end
+    if upload then
+        local id,book=next(entry.books)
+        if not id then return false end
+        return self:_comment_chapter_list_menu(book,book.catalog,"选择对应章节",function(_,chapter)
+            if self:_comment_binding_key()~=path then return end
+            local ok,err=self:_local_binding():assign(path,index,id,chapter.chapterUid,false)
+            if not ok then self:info("保存映射失败："..tostring(err));return end
+            self:_refresh_comment_binding()
+            self:toast("章节对应关系已保存",2)
+            self:_show_reader_comment_center()
+        end,1,function() self:_local_chapter_map_menu() end)
+    end
     local items={}
     for id,book in pairs(entry.books or {}) do
         for _,chapter in ipairs(book.catalog or {}) do
             local chosen_id,chosen_uid=id,tostring(chapter.chapterUid)
             items[#items+1]={label=tostring(chapter.title or "章节"),
                 value=tostring(book.title or id),callback=function()
+                    if self:_comment_binding_key()~=path then return end
                     local ok,err=self:_local_binding():assign(path,index,chosen_id,chosen_uid,append)
                     if not ok then self:info("保存映射失败："..tostring(err)) return end
-                    self:_refresh_current_comment_overlay(true)
+                    self:_refresh_comment_binding()
                     self:toast("章节对应关系已保存",2)
                     self:_show_reader_comment_center()
                 end}
@@ -16188,14 +16792,13 @@ function Plugin:_local_assign_chapter(index,append)
         on_back=function() self:_local_chapter_map_menu() end}
 end
 function Plugin:_local_chapter_map_menu()
-    local path=self:_local_comment_path()
+    local path,upload=self:_comment_binding_key()
     if not path then return false end
     local Map=require("miuread.local_chapter_map")
-    local rows=Map.snapshot(self.ui)
+    local rows,index,scope=self:_comment_binding_chapters()
     local entry=self:_local_comment_entry()
-    local index=Map.current_index(self.ui)
     local items={}
-    if index then
+    if index and not upload then
         items[#items+1]={label="按已缓存原文匹配本章",value="至少两条命中",
             callback=function()
                 local vote,err=Map.vote_for_current(self.ui,rows,index,entry and entry.books,
@@ -16208,7 +16811,8 @@ function Plugin:_local_chapter_map_menu()
             end}
     end
     for i,row in ipairs(rows) do
-        local local_index=i
+        if not upload or i==index then
+        local local_index=row.key or i
         local found=Map.targets(entry,rows,i)
         local value=#found>0 and (tostring(found[1].title)..(#found>1 and " +"..tostring(#found-1) or "")) or "未匹配"
         items[#items+1]={label=tostring(row.title or "目录 "..i),value=U.utf8_truncate(value,20,"…"),
@@ -16217,21 +16821,38 @@ function Plugin:_local_chapter_map_menu()
                     on_back=function() self:_local_chapter_map_menu() end,
                     sections={{rows={
                         {label="替换映射",callback=function() self:_local_assign_chapter(local_index,false) end},
-                        {label="追加映射",callback=function() self:_local_assign_chapter(local_index,true) end},
+                        not upload and {label="追加映射",callback=function() self:_local_assign_chapter(local_index,true) end} or
+                            {label="按已缓存原文匹配本章",callback=function()
+                                local bounds=self:_comment_binding_bounds(scope,rows,index)
+                                if not bounds or self:_comment_binding_key()~=path then return end
+                                local doc=self.ui.document
+                                local vote,err=Map.vote_for_current(self.ui,rows,index,entry.books,
+                                    function(id,uid) return self.comment_sync:load(id,uid) end,
+                                    function(quote) return require("miuread.comment_locator").find(doc,quote,bounds) end)
+                                if not vote then self:info(tostring(err));return end
+                                local ok,save_err=self:_local_binding():assign(path,local_index,vote.bookId,vote.chapterUid,false)
+                                if not ok then self:info(tostring(save_err));return end
+                                self:_refresh_comment_binding()
+                                self:_show_reader_comment_center()
+                            end},
                         {label="清除手动映射",callback=function()
-                            self:_local_binding():clear_assignment(path,local_index)
-                            self:_refresh_current_comment_overlay(true)
+                            if self:_comment_binding_key()~=path then return end
+                            local ok,err=self:_local_binding():clear_assignment(path,local_index)
+                            if not ok then self:info(tostring(err));return end
+                            self:_refresh_comment_binding()
                             self:_local_chapter_map_menu()
                         end},
                     }}}}
             end}
+        end
     end
+    if #items==0 then items[1]={label="当前章节无法识别",enabled=false} end
     return ReaderListDialog.show{title="章节匹配管理",subtitle="标题匹配 / 原文辅助 / 手动修正",
         items=items,page_size=10,on_back=function() self:_show_reader_comment_center() end}
 end
 function Plugin:_local_comment_fetch_current(back_callback)
     local targets=self:_local_comment_targets()
-    if #targets==0 then
+    if #targets==0 and self:_local_comment_path() then
         local Map=require("miuread.local_chapter_map")
         local path=self:_local_comment_path()
         local entry=self:_local_comment_entry()
@@ -16307,14 +16928,19 @@ function Plugin:_local_comment_range_books(back_callback)
         on_back=back_callback or function() self:_show_reader_comment_center() end}
 end
 function Plugin:_local_comment_fetch_menu(back_callback)
+    local _,upload=self:_comment_binding_key()
+    local rows={
+        {label="当前章节",value="获取 / 更新",callback=function()
+            self:_local_comment_fetch_current(back_callback) end},
+        {label="指定章节范围",value=upload and "可选整本" or "可选择关联书籍",callback=function()
+            self:_local_comment_range_books(back_callback) end},
+    }
+    if upload then
+        rows[#rows+1]=self:_comment_preload_setting(function() self:_local_comment_fetch_menu(back_callback) end)
+    end
     ReaderSettingsDialog.show{title="获取 / 更新评论",
         on_back=back_callback or function() self:_show_reader_comment_center() end,
-        sections={{title="",rows={
-            {label="当前章节",value="获取 / 更新",callback=function()
-                self:_local_comment_fetch_current(back_callback) end},
-            {label="指定章节范围",value="可选择关联书籍",callback=function()
-                self:_local_comment_range_books(back_callback) end},
-        }}}}
+        sections={{title="",rows=rows}}}
     return true
 end
 function Plugin:_local_comment_cached_list(back_callback)
@@ -16322,7 +16948,9 @@ function Plugin:_local_comment_cached_list(back_callback)
     local items={}
     for _,target in ipairs(targets) do
         local groups=self.comment_sync:load(target.bookId,target.chapterUid) or {}
+        local seen={}
         for _,group in ipairs(groups) do
+            seen[group.range]=#(group.texts or {})>0
             for _,comment in ipairs(group.texts or {}) do
                 local chosen=target
                 local range=group.range
@@ -16334,6 +16962,18 @@ function Plugin:_local_comment_cached_list(back_callback)
                         self:_show_thought_href(Thoughts.href(chosen.bookId,chosen.chapterUid,range))
                         self._opening_cached_comment=nil
                     end}
+            end
+        end
+        if self:_reader_session_is_weread() then
+            local marks=self.comment_sync:load_marks(target.bookId,target.chapterUid)
+            for _,mark in ipairs(marks and marks.underlines or {}) do
+                if not seen[mark.range] then
+                    local range,quote=mark.range,tostring(mark.markText or "")
+                    items[#items+1]={icon="comment",
+                        label=quote~="" and U.utf8_truncate(quote,44,"…") or "书城版段落想法",
+                        value="查看",
+                        callback=function() self:_show_thought_href(Thoughts.href(target.bookId,target.chapterUid,range),quote) end}
+                end
             end
         end
     end
@@ -16532,7 +17172,7 @@ function Plugin:_show_reader_comment_center(back_callback)
         opaque_fullscreen=true,
         title="评论",
         subtitle=function()
-            local scope=self:_current_thought_favorite_scope()
+            local scope=self:_public_comment_scope()
             local total=self:_thought_favorite_count()
             local book_count=scope.book_id~="" and self:_thought_favorite_count({book_id=scope.book_id}) or 0
             return "评论收藏 "..tostring(book_count).." / "..tostring(total).." · "..self:_thoughts_enabled_label()
@@ -16540,7 +17180,7 @@ function Plugin:_show_reader_comment_center(back_callback)
         on_back=back_callback or function() self:show_reader_quick_panel() end,
         on_home=function() return self:_reader_home_action("reader surface") end,
         sections=function()
-            local scope=self:_current_thought_favorite_scope()
+            local scope=self:_public_comment_scope()
             local total=self:_thought_favorite_count()
             local book_count=scope.book_id~="" and self:_thought_favorite_count({book_id=scope.book_id}) or 0
             local chapter_count=(scope.book_id~="" and scope.chapter_uid~="")
@@ -16548,35 +17188,45 @@ function Plugin:_show_reader_comment_center(back_callback)
             local cache=scope.book_id~="" and scope.chapter_uid~=""
                 and self.comment_sync:status(scope.book_id,scope.chapter_uid)
                 or {has_cache=false,status="not_fetched",comments=0}
-            if self:_local_comment_path() then
-                for _,target in ipairs(self:_local_comment_targets()) do
-                    local state=self.comment_sync:status(target.bookId,target.chapterUid)
+            local binding_key,upload=self:_comment_binding_key()
+            local is_local=self:_local_comment_path()~=nil
+            local local_bound=binding_key~=nil and self:_local_comment_enabled()
+            local use_binding=is_local or (upload and local_bound)
+            local target
+            if use_binding then
+                cache={has_cache=false,status="not_fetched",comments=0}
+                local targets=self:_local_comment_targets(scope)
+                target=targets[1]
+                for _,candidate in ipairs(targets) do
+                    local state=self.comment_sync:status(candidate.bookId,candidate.chapterUid)
                     if state.has_cache then cache=state;break end
                 end
             end
             local can_fetch=scope.book_id~="" and scope.chapter_uid~=""
-            local is_local=self:_local_comment_path()~=nil
-            local local_bound=is_local and self:_local_comment_enabled()
+            local marks=upload and target and self.comment_sync:load_marks(target.bookId,target.chapterUid)
             local content_rows={
-                {icon="download",label="获取公开评论",value=self._comment_range_task and "任务进行中" or "当前章节 / 指定范围",
+                {icon="download",label="获取公开评论",value=self._comment_range_task and "任务进行中" or "本章 / 指定范围 / 整本",
                     enabled=scope.book_id~="" or local_bound,arrow=true,callback=function()
-                        if is_local then self:_local_comment_fetch_menu(reopen)
+                        if use_binding then self:_local_comment_fetch_menu(reopen)
                         else self:_comment_fetch_mode_menu(reopen) end
                     end},
-                {icon="comment",label="查看本章评论",value=self:_reader_comment_status_label(scope),
-                    enabled=can_fetch and cache.has_cache,arrow=true,
+                {icon="comment",label="查看本章评论",value=upload and local_bound and
+                    (target and self:_reader_comment_status_label({book_id=target.bookId,chapter_uid=target.chapterUid})
+                        or "章节尚未匹配") or self:_reader_comment_status_label(scope),
+                    enabled=can_fetch and (cache.has_cache or (marks and #marks.underlines>0)),arrow=true,
                     callback=function()
-                        if is_local then self:_local_comment_cached_list(reopen)
+                        if use_binding then self:_local_comment_cached_list(reopen)
                         else self:_show_current_chapter_comments(scope,reopen) end
                     end},
             }
-            if not is_local and scope.book_id~="" then
+            if not use_binding and scope.book_id~="" then
                 content_rows[#content_rows+1]={icon="highlight",label="热门划线",arrow=true,
                     callback=function() self:_show_hot_marks(scope.book_id,reopen) end}
             end
-            if is_local then
-                table.insert(content_rows,1,{icon="current-book",label="关联微信读书书籍",
-                    value=local_bound and "添加书籍" or "尚未关联",arrow=true,
+            if binding_key then
+                local linked_edition=upload and local_bound and select(2,next(self:_local_comment_entry().books))
+                table.insert(content_rows,1,{icon="current-book",label=upload and "关联书城版" or "关联微信读书书籍",
+                    value=linked_edition and linked_edition.title or (local_bound and "添加书籍" or "尚未关联"),arrow=true,
                     callback=function() self:_local_book_search_dialog(false) end})
                 content_rows[#content_rows+1]={icon="toc",label="章节匹配管理",arrow=true,
                     enabled=local_bound,callback=function() self:_local_chapter_map_menu() end}
@@ -19238,6 +19888,35 @@ function Plugin:_reader_quick_panel_options()
         definitions.edge_guard,
     }
 
+    if self:_reader_translation_candidate() then
+        actions[#actions+1]={key="chinese",icon="swap",label="简繁",
+            active=self:_reader_chinese_simplified()==true and require("miuread.translation").has_chinese_pair(
+                self:_reader_translation_profile(),self:_reader_translation_current_uid()),
+            callback=function() self:_toggle_reader_chinese() end}
+        local action={key="translation",icon="swap",label="双语",
+            active=self:_reader_bilingual_active(),
+            callback=function() self:_reader_quick_bilingual() end,
+            hold_callback=function()
+                self:_show_reader_translation_panel(function() self:show_reader_quick_panel() end)
+            end}
+        table.insert(actions,action)
+    else
+        local local_path=self:_reader_offline_chinese_path()
+        if local_path then
+            actions[#actions+1]={key="chinese",icon="swap",label="简繁",
+                active=require("miuread.offline_chinese").view(local_path)~=nil,
+                callback=function() self:_toggle_reader_offline_chinese() end,
+                hold_callback=function() self:_toggle_reader_offline_chinese(true) end}
+        end
+        if self:_reader_is_reflowable() then
+            if self:_reader_session_is_weread() and Device.model=="KindleVoyage" then
+                actions[#actions+1]={key="chinese",icon="swap",label="简繁",
+                    callback=function() self:_show_reader_chinese_excerpt() end}
+            end
+            actions[#actions+1]={key="translation",icon="swap",label="双语",
+                callback=function() self:_show_reader_external_translation() end}
+        end
+    end
     local typeset
     if self:_reader_is_reflowable() then
         typeset={
@@ -21713,6 +22392,19 @@ function Plugin:_register_online_history_filter()
 end
 
 function Plugin:_install_online_eof_hook()
+    local controller=self.ui and (self.ui.rolling or self.ui.paging)
+    if controller and type(controller.onGotoViewRel)=="function" and not controller._miuread_reading_turn then
+        local native_turn=controller.onGotoViewRel
+        controller._miuread_reading_turn=true
+        controller.onGotoViewRel=function(target,diff,...)
+            local previous=self._public_comment_forward_turn
+            self._public_comment_forward_turn=tonumber(diff)==1
+            local ok,result=pcall(native_turn,target,diff,...)
+            self._public_comment_forward_turn=previous
+            if not ok then error(result,0) end
+            return result
+        end
+    end
     local status=self.ui and self.ui.status
     if not status or type(status.onEndOfBook)~="function" or status._miuread_online_eof then return end
     local native_end=status.onEndOfBook
@@ -21720,16 +22412,29 @@ function Plugin:_install_online_eof_hook()
     status.onEndOfBook=function(target,...)
         local path=normalized_reader_file(self:_current_document_path())
         local cache=require("miuread.online_cache")
+        self:_record_comment_eof()
         if not cache.is_online_file(self.store,path) then return native_end(target,...) end
-        local book,record=self.store:file_record_fast(path,false)
-        if book and record and record.chapter_uid then
-            cache.mark_finished(self.store,tostring(book.book_id),tostring(record.chapter_uid),path)
-        end
         if not self:onEndOfBook() then
             self:status_toast("章节读完","可从阅读菜单继续下一章",2)
         end
         return true
     end
+end
+
+function Plugin:_record_comment_eof()
+    if not self._public_comment_forward_turn or not self:_reader_session_is_weread()
+        or not (self.ui and self.ui.document) then return end
+    local document=self.ui.document
+    local total=self:_reader_toolbar_cache().total
+    if not total and document.getPageCount then total=document:getPageCount() end
+    local state=self._comment_reading
+    if not state or state.document~=document or state.eof_recorded then return end
+    local chapter=require("miuread.comment_reading").at_end(state,tonumber(total))
+    if not chapter then return end
+    state.eof_recorded=true
+    self:_finish_public_comment_chapter(chapter)
+    require("miuread.online_cache").mark_finished(
+        self.store,chapter.book_id,chapter.uid,self:_current_document_path())
 end
 
 function Plugin:_online_cache_protected()
@@ -21771,6 +22476,7 @@ function Plugin:_online_cache_has_whole_book(book_id)
 end
 
 function Plugin:_schedule_online_cache_cleanup()
+    self:_schedule_public_comment_cleanup()
     if HOME_SESSION.online_cache_cleanup then return end
     local attempts=0
     local task
@@ -23435,7 +24141,14 @@ function Plugin:_finish_download_runtime(runtime,result)
         else
             first=(opt.generate_translation_uid and require("miuread.translation_generation").friendly_error(err)) or U.first_line(err)
         end
-        if was_background then
+        local official_unavailable=opt.generate_translation_uid
+            and require("miuread.translation_generation").can_offer_excerpt(err)
+        if official_unavailable and opt.generate_translation_uid and opt.offer_excerpt==true
+            and tostring(opt.translation_target_file)==tostring(self:_current_document_path())
+            and tostring(opt.generate_translation_uid)==tostring(self:_reader_translation_current_uid())
+            and not reader_close_active() then
+            self:_show_reader_external_translation()
+        elseif was_background then
             local toast_title=auth_required and "下载登录验证失败" or (rate_limited and "请求受限"
                 or (network_failed and "等待网络" or (image_missing and "插图加载失败" or "觅阅")))
             local toast_text=auth_required and "后台下载已暂停，登录恢复后可从断点继续"
@@ -25132,8 +25845,7 @@ function Plugin:_chapter_navigation_context(force,eink_catalog)
         if cached.state=="LAST" then return nil,"last_chapter",cached end
         if cached.state=="NEXT" then return cached,nil,cached end
     end
-    local book,record,kind=self.store:file_record_fast(path,false)
-    if not book then book,record,kind=self.store:identify_file(path,false) end
+    local book,record,kind=self.store:recover_miuread_file(path,true)
     if type(book)~="table" or type(record)~="table" then return nil,"unidentified" end
     local current_uid=tostring(record.chapter_uid or "")
     if current_uid=="" or record.partial_range==true then return nil,"not_single_chapter" end
@@ -25561,6 +26273,12 @@ function Plugin:_inherit_chapter_layout(path)
         if ui.font and ui.font.font_family_fonts then
             destination:saveSetting("font_family_fonts",U.copy(ui.font.font_family_fonts))
         end
+        if ui.doc_settings and incoming:match("%.epub$") then
+            local simplified=ui.doc_settings:readSetting("miuread_chinese_simplified")
+            if type(simplified)=="boolean" then
+                destination:saveSetting("miuread_chinese_simplified",simplified)
+            end
+        end
         destination:flush()
     end)
     if not okay then logger.warn("[MiuRead][Typography] chapter settings handoff failed",tostring(err)) end
@@ -25695,8 +26413,9 @@ function Plugin:_toggle_chapter_continuous()
 end
 
 function Plugin:onEndOfBook()
-    if self.store:preferences().chapter_continuous_enabled~=true then return false end
     if not (self.ui and self.ui.document) or not self:_reader_session_is_weread() then return false end
+    self:_record_comment_eof()
+    if self.store:preferences().chapter_continuous_enabled~=true then return false end
     if self._chapter_transition_active==true or HOME_SESSION.chapter_switch_active==true then return true end
     local ctx,reason,detail=self:_chapter_prefetch_context()
     if ctx then return self:_open_next_single_chapter({source="end_of_book",seamless=true})~=false end
@@ -25842,7 +26561,7 @@ end
 
 function Plugin:open_file(path)
     if not path then self:info(_("No cached file")); return end
-    local book=self.store:identify_file(path,false)
+    local book=self.store:recover_miuread_file(path,true)
     local book_id=book and tostring(book.book_id or book.bookId or "") or ""
     local resolved=book_id~="" and self.access:resolve_path(book_id,path) or path
     if not resolved or not U.file_exists(resolved) then self:info(_("No cached file")); return end
@@ -26736,16 +27455,154 @@ function Plugin:_show_online_cache_management(book_id)
     })
 end
 
+function Plugin:_public_comment_cleanup_busy()
+    local reader=self:_active_reader_ui()
+    local owner=reader and reader.miuread or self
+    return owner._next_comment_preload or owner._current_comment_marks or owner._thought_popup
+        or (owner._comment_range_task and not owner._comment_range_task.paused)
+        or (owner.interactive_network_async and owner.interactive_network_async:busy())
+        or (owner.download_task and owner.download_task:busy())
+        or (owner.cache_cleanup_task and owner.cache_cleanup_task:busy())
+        or owner:_page_transition_active()
+        or (reader and not owner:_reader_background_idle()),owner
+end
+
+function Plugin:_run_public_comment_cleanup(options)
+    if HOME_SESSION.public_comment_cleanup_active then
+        if options.manual then self:toast("公开想法缓存正在清理",2) end
+        return
+    end
+    local cache=require("miuread.public_comment_cache")
+    local ids=cache.list_books(self.store,options.book_id)
+    local index,removed,failed,wait=1,0,0,0
+    local task
+    task=function()
+        if HOME_SESSION.public_comment_cleanup_active~=task then return end
+        local busy,owner=self:_public_comment_cleanup_busy()
+        if HOME_EXITING or HOME_SESSION.suspended or UIManager._exit_code~=nil then
+            HOME_SESSION.public_comment_cleanup_active=nil
+            return
+        end
+        if busy or PowerState.state()~="NORMAL" then
+            wait=wait+1
+            if wait<=12 then UIManager:scheduleIn(2,task);return end
+            failed=failed+1
+            index=#ids+1
+        end
+        local id=ids[index]
+        if id then
+            local scope=owner.ui and owner.ui.document and owner:_public_comment_scope() or {}
+            -- Automatic cleanup always leaves the open book alone. Manual
+            -- cleanup can clear its other chapters when the boundary is known.
+            local target=scope.book_id and owner:_linked_comment_target(scope)
+            local active_id=target and target.bookId or scope.book_id
+            local active_uid=target and target.chapterUid or scope.chapter_uid
+            if (id~=scope.book_id and id~=active_id) or (options.manual and active_uid~="") then
+                options.protected=scope.book_id and {[scope.book_id]=scope.chapter_uid} or {}
+                if target then options.protected[active_id]=active_uid end
+                local ok,count,total=pcall(cache.prune_book,self.store,id,options)
+                if ok then removed=removed+count;failed=failed+total-count
+                else failed=failed+1;logger.warn("[MiuRead][CommentCache]",tostring(count)) end
+            end
+            index=index+1
+            UIManager:scheduleIn(.05,task)
+            return
+        end
+        HOME_SESSION.public_comment_cleanup_active=nil
+        if options.manual then
+            self:toast("已清理 "..tostring(removed).." 章公开想法缓存"
+                ..(failed>0 and "，部分暂无法清理" or ""),3)
+        elseif removed>0 then logger.info("[MiuRead][CommentCache] expired chapters=",removed) end
+    end
+    HOME_SESSION.public_comment_cleanup_active=task
+    UIManager:scheduleIn(.1,task)
+end
+
+function Plugin:_schedule_public_comment_cleanup()
+    if HOME_SESSION.public_comment_cleanup_task or HOME_SESSION.public_comment_cleanup_active then return end
+    local now=os.time()
+    if HOME_SESSION.public_comment_cleanup_at and now-HOME_SESSION.public_comment_cleanup_at<900 then return end
+    local task
+    task=function()
+        if HOME_SESSION.public_comment_cleanup_task~=task then return end
+        HOME_SESSION.public_comment_cleanup_task=nil
+        if HOME_EXITING or HOME_SESSION.suspended or self:_active_reader_ui() then return end
+        HOME_SESSION.public_comment_cleanup_at=os.time()
+        self:_run_public_comment_cleanup({})
+    end
+    HOME_SESSION.public_comment_cleanup_task=task
+    UIManager:scheduleIn(8,task)
+end
+
+function Plugin:_show_public_comment_cache_management(book_id)
+    local dialog
+    local function confirm(include_manual)
+        UIManager:close(dialog)
+        UIManager:show(ConfirmBox:new{
+            text=(book_id and "清理所选书籍" or "清理全部书籍")
+                ..(include_manual and "的公开想法缓存，包括主动获取的章节？" or "的自动和旧版公开想法缓存？")
+                .."\n\n个人书签、划线和想法会保留。",
+            ok_text="清理",cancel_text="取消",
+            ok_callback=function()
+                self:_run_public_comment_cleanup({manual=true,include_manual=include_manual,book_id=book_id})
+            end,
+        })
+    end
+    dialog=ButtonDialog:new{title="公开想法缓存",buttons={
+        {{text="清理自动和旧版缓存",callback=function() confirm(false) end}},
+        {{text="也清理手动缓存",callback=function() confirm(true) end}},
+        {{text="取消",callback=function() UIManager:close(dialog) end}},
+    }}
+    UIManager:show(dialog)
+end
+
+function Plugin:_show_reading_cache_scope(public_comments)
+    local function open(id)
+        if public_comments then self:_show_public_comment_cache_management(id)
+        else self:_show_online_cache_management(id) end
+    end
+    local rows={{text="全部书籍",callback=function() open() end}}
+    local library=self.store:library()
+    if public_comments then
+        for _,id in ipairs(require("miuread.public_comment_cache").list_books(self.store)) do
+            local book=library[id]
+            if book then rows[#rows+1]={text=book.title or id,callback=function() open(id) end} end
+        end
+    else
+        local ids={}
+        for id,book in pairs(library) do
+            for _,variants in pairs(book.chapters or {}) do
+                if variants.online then ids[id]=true;break end
+            end
+        end
+        for id in pairs(self.store:get("prefetch_cache",{})) do ids[id]=true end
+        local ordered={}
+        for id in pairs(ids) do ordered[#ordered+1]=id end
+        table.sort(ordered)
+        for _,id in ipairs(ordered) do
+            local book=library[id]
+            rows[#rows+1]={text=book and book.title or id,callback=function() open(id) end}
+        end
+    end
+    local scope=self.ui and self.ui.document and self:_public_comment_scope()
+    if scope and scope.book_id~="" then
+        table.insert(rows,1,{text="当前书籍 · "..scope.book_title,callback=function() open(scope.book_id) end})
+    end
+    return self:_show_miuread_menu(public_comments and "公开想法缓存" or "在线阅读缓存",rows)
+end
+
 function Plugin:show_download_cleanup_dialog()
     if self:_guard_cache_action("打开存储清理",function() self:show_download_cleanup_dialog() end) then return end
     if HomeView.is_shown() and not self:_active_reader_ui() then
         return ActionSheet.show{
             title="存储清理",
-            subtitle="不会删除书籍 划线 想法 阅读记录或已完成下载",
+            subtitle="个人书签、划线、想法和阅读记录会保留",
             actions={
                 {icon="⌫",label="临时文件",detail="清理下载断点、失败任务与扩展安装残留",callback=function() self:_clear_download_residue() end},
                 {icon="⇥",label="在线阅读缓存",detail=human_size(require("miuread.online_cache").inspect(self.store,{measure_only=true}).bytes),
-                    callback=function() self:_show_online_cache_management() end},
+                    callback=function() self:_show_reading_cache_scope(false) end},
+                {icon="comment",label="公开想法缓存",detail="按书籍清理公开想法和段落标记",
+                    callback=function() self:_show_reading_cache_scope(true) end},
                 {icon="▧",label="失效封面缓存",detail="需要时会自动重新生成",callback=function() self:_clear_cover_cache() end},
             },
             footer_action={label="取消",callback=function() end},
@@ -26754,7 +27611,8 @@ function Plugin:show_download_cleanup_dialog()
     local dialog
     dialog=ButtonDialog:new{title="清理下载与缓存",title_align="center",buttons={
         {{text="清理临时文件",callback=function() UIManager:close(dialog); self:_clear_download_residue() end}},
-        {{text="在线阅读缓存",callback=function() UIManager:close(dialog); self:_show_online_cache_management() end}},
+        {{text="在线阅读缓存",callback=function() UIManager:close(dialog); self:_show_reading_cache_scope(false) end}},
+        {{text="公开想法缓存",callback=function() UIManager:close(dialog); self:_show_reading_cache_scope(true) end}},
         {{text="清理封面缓存",callback=function() UIManager:close(dialog); self:_clear_cover_cache() end}},
         {{text="取消",callback=function() UIManager:close(dialog) end}},
     }}
@@ -27024,10 +27882,19 @@ end
 function Plugin:_reading_time_status_label()
     if (self.store:preferences().sync or {}).time_enabled~=true then return "未启用" end
     local sync=self.sync
-    if not sync or not sync.current or sync.suspended or sync.reading_end_finalized then return "—" end
+    if not sync or sync.suspended or sync.reading_end_finalized then return "—" end
+    if not sync.current then
+        if self:_current_document_path() then
+            return self:_reader_session_is_local() and "本机统计" or "书籍来源待确认"
+        end
+        return "—"
+    end
     local backend=sync.reading_time_backend
     if backend=="eink" and sync.offline_time and sync.offline_time.active
         and sync.offline_time.active.sync==sync then return "E-Ink · 正在记录" end
+    if sync.offline_time and sync.offline_time.capture_error=="statistics_unavailable" then return "请开启 KOReader 阅读统计" end
+    if sync.last_stage=="当前文件未启用阅读时间同步"
+        and (sync.current.record or {}).document_format=="pdf" then return "PDF 版本或来源待确认" end
     return "—"
 end
 
@@ -31348,10 +32215,7 @@ function Plugin:_current_book_record()
     if r then return r end
     local doc=self.ui and self.ui.document
     local path=doc and (doc.file or (doc.getFilePath and doc:getFilePath()))
-    local b,rec,variant=self.store:file_record_fast(path,false)
-    if not b and path and tostring(path):lower():match("%.epub$") then
-        b,rec,variant=self.store:identify_file(path,false)
-    end
+    local b,rec,variant=self.store:recover_miuread_file(path,true)
     if b then return {book=b,record=rec,variant=variant,path=path} end
 end
 
@@ -31714,7 +32578,6 @@ function Plugin:local_library_directory_dialog()
             home.local_shelf_folder_path=normalized
             home.page_by_section=type(home.page_by_section)=="table" and home.page_by_section or {}
             home.page_by_section.device=1
-            home.page_by_section.shelf=1
             self:_save_home_preferences(home,preferences)
             self._home_local_scan_error=nil
             self:toast("正在扫描本地书库…",1.5)
@@ -33373,6 +34236,55 @@ function Plugin:_current_thought_favorite_scope()
     return scope
 end
 
+function Plugin:_public_comment_scope(page)
+    if not self:_reader_session_is_weread() then return self:_current_thought_favorite_scope() end
+    local context=self:_current_book_record()
+    if not context or not context.book or not context.record then return {book_id="",chapter_uid=""} end
+    local book,record=context.book,context.record
+    local rolling=self.ui and self.ui.rolling
+    local uid,start,next_page=require("miuread.comment_reading").chapter(
+        self.ui,record,page or self:_reader_current_page(),rolling and rolling.xpointer)
+    return {book_id=tostring(book.book_id or book.bookId or ""),book_title=book.title or "",
+        chapter_uid=uid or "",chapter_title=self:_thought_chapter_title_from_rows(record.chapter_map,uid),
+        start=start,next_page=next_page,record=record,context=context}
+end
+
+function Plugin:_bind_public_comment_chapter(page)
+    if not page or not (self.ui and self.ui.document) then return end
+    local reading=require("miuread.comment_reading")
+    local state=self._comment_reading
+    if not state or state.document~=self.ui.document then
+        state={document=self.ui.document}
+        self._comment_reading=state
+    end
+    reading.observe(state,page)
+    local scope=self:_public_comment_scope(page)
+    local previous=state.chapter
+    local before=previous and previous.uid
+    local uid=scope.chapter_uid~="" and scope.chapter_uid or nil
+    reading.bind(state,scope.book_id,uid,scope.start,scope.next_page)
+    if state.chapter then
+        if before==uid then state.chapter.linked_target=previous.linked_target
+        else state.chapter.linked_target=self:_linked_comment_target(scope) end
+    end
+    if before~=uid then
+        self:_cancel_next_comment_preload("chapter changed")
+        if not self:_current_book_supports_miuread_marks() then self:_schedule_comment_overlay_refresh(true) end
+        if uid then self:_schedule_next_comment_preload(3) end
+    end
+end
+
+function Plugin:_finish_public_comment_chapter(chapter)
+    local cache=require("miuread.public_comment_cache")
+    local store=self.store
+    UIManager:scheduleIn(.1,function()
+        local finished=cache.finish(store,chapter.book_id,chapter.uid)
+        local target=chapter.linked_target
+        if target then finished=cache.finish(store,target.bookId,target.chapterUid) or finished end
+        if finished then self:_schedule_online_cache_cleanup() end
+    end)
+end
+
 function Plugin:_thought_favorite_sort_label(sort)
     sort=tostring(sort or "saved")
     if sort=="created" then return "评论时间" end
@@ -34021,7 +34933,7 @@ function Plugin:_open_thought_info(info,generation)
             left_hand=prefs.left_hand==true,
             on_manage_own=function(comment)
                 if self.ui and self.ui.document==document then
-                    self:_show_personal_thought(info.book_id,comment.note)
+                    self:_show_personal_thought(info.personal_book_id or info.book_id,comment.note)
                 end
             end,
             on_close=on_close,
@@ -34212,6 +35124,7 @@ function Plugin:_fetch_in_text_comment(info,more,popup_page,done)
     local auth=U.copy(self.store:auth())
     local data_dir,temp_dir=self.store.data_dir,self.store.temp_dir
     local book_id,uid,range=info.book_id,info.chapter_uid,info.range
+    require("miuread.public_comment_cache").track(self.store,book_id,uid)
     local page=self:_reader_current_page()
     local generation=self._thought_popup_generation
     local before=more and Thoughts.find(self.store,book_id,uid,range)
@@ -34247,7 +35160,7 @@ function Plugin:_fetch_in_text_comment(info,more,popup_page,done)
             return
         end
         self:_show_paragraph_thoughts({book_id=book_id,chapter_uid=uid,range=range,quote=info.quote,
-            cached_only=true,popup_page=next_popup,allow_empty=count==0,own=info.own})
+            cached_only=true,popup_page=next_popup,allow_empty=count==0,own=info.own,personal_book_id=info.personal_book_id})
     end,{status_title="段落想法",status_text="正在读取…",timeout=35,on_cancel=done})
 end
 
@@ -34272,9 +35185,10 @@ function Plugin:_schedule_current_comment_marks(scope,cached,record,verify_sourc
     if active and active.key==key and active.document==document then return end
     self:_cancel_current_comment_marks("chapter changed")
     local path=self:_current_document_path()
-    local native=require("miuread.comment_locator").uses_eink_ranges(path,record)
+    local native=not scope.linked and require("miuread.comment_locator").uses_eink_ranges(path,record)
     local version=native and tonumber(record.progress_source_book_version)
-    if not verify_source and cached and os.time()-(tonumber(cached.updated_at) or 0)<1800 then
+    if scope.linked and require("miuread.comment_sync").marks_fresh(cached,true) then return end
+    if not scope.linked and not verify_source and cached and os.time()-(tonumber(cached.updated_at) or 0)<1800 then
         local underlines=cached.underlines or {}
         local needs_source=native and #underlines>0
         if not native then
@@ -34293,7 +35207,12 @@ function Plugin:_schedule_current_comment_marks(scope,cached,record,verify_sourc
         self._current_comment_marks_timer=nil
         if not (self.ui and self.ui.document==document) or reader_close_active()
             or not self:_thoughts_enabled() or self._miuread_suspended or HOME_SESSION.suspended then return end
-        local current=self:_current_thought_favorite_scope()
+        local current=self:_public_comment_scope()
+        if scope.linked then
+            local target=self:_linked_comment_target(current)
+            if not target or current.chapter_uid~=scope.upload_uid then return end
+            current={book_id=target.bookId,chapter_uid=target.chapterUid}
+        end
         if current.book_id~=book_id or current.chapter_uid~=uid then return end
         if (self._comment_range_task and not self._comment_range_task.paused)
             or not self:_reader_background_idle() then
@@ -34305,15 +35224,17 @@ function Plugin:_schedule_current_comment_marks(scope,cached,record,verify_sourc
             return
         end
         if self:_network_radio_hint()==false or not self:is_online() then return end
+        if HOME_SESSION.public_comment_cleanup_active then return end
         if self._next_comment_preload then self:_cancel_next_comment_preload("current chapter takes priority") end
         local worker=Async:new(self.store,{disable_fallback=true,poll_interval=.35})
         if not worker:available() then return end
         local runtime={async=worker,key=key,document=document}
         self._current_comment_marks=runtime
+        require("miuread.public_comment_cache").track(self.store,book_id,uid)
         self._current_comment_marks_last={key=key,document=document,at=os.time()}
         local auth=U.copy(self.store:auth())
         local data_dir,temp_dir=self.store.data_dir,self.store.temp_dir
-        local source_context={file=path,version=version or nil,native=native}
+        local source_context=scope.linked and {reference=true} or {file=path,version=version or nil,native=native}
         local started=worker:run("comment-marks",function()
             return self:_comment_worker(auth,data_dir,temp_dir,"fetch_marks",book_id,uid,source_context)
         end,function(reply)
@@ -34324,6 +35245,7 @@ function Plugin:_schedule_current_comment_marks(scope,cached,record,verify_sourc
             if result and result.auth_changed then self:_apply_interactive_auth{auth=result.auth,changed=true} end
             if result and result.request_ok and self.ui and self.ui.document==document then
                 self:_schedule_comment_overlay_refresh(true)
+                self:_schedule_next_comment_preload(2)
             elseif not result or not result.request_ok then
                 if self._comment_overlay_chapter==key then self._comment_overlay_chapter=nil end
                 logger.warn("[MiuRead][CommentMarks] failed","book=",book_id,"chapter=",uid,
@@ -34595,17 +35517,23 @@ function Plugin:_on_comment_overlay_tap(ges)
     local anchor=hit or personal
     local scope=anchor or self:_current_thought_favorite_scope()
     local weread=self:_reader_session_is_weread()
-    local own=weread and anchor and self:_thoughts_for_paragraph(scope.book_id,scope.chapter_uid,anchor.range) or {}
+    local own_scope,own_anchor=scope,anchor
+    if hit and hit.linked then
+        own_scope=personal or self:_public_comment_scope()
+        own_anchor=personal
+    end
+    local own=weread and own_anchor and self:_thoughts_for_paragraph(
+        own_scope.book_id,own_scope.chapter_uid,own_anchor.range) or {}
     if #live>0 then
         local rows,stored={},{}
-        if weread then rows,stored=self:_personal_thought_rows(scope.book_id) end
+        if weread then rows,stored=self:_personal_thought_rows(own_scope.book_id) end
         local by_id,known={},{}
         for _,row in ipairs(rows) do if row.local_id then by_id[row.local_id]=row end end
         for _,row in ipairs(stored) do known[row.local_id]=true end
         local seen={}
         for _,note in ipairs(own) do if note.local_id then seen[note.local_id]=true end end
         for _,item in ipairs(live) do
-            local id=LocalAnnotationDatabase.annotation_id(scope.book_id,item)
+            local id=LocalAnnotationDatabase.annotation_id(own_scope.book_id,item)
             local note=by_id[id]
             if note and not seen[id] then
                 own[#own+1]=note
@@ -34618,7 +35546,7 @@ function Plugin:_on_comment_overlay_tap(ges)
     if not hit and #own==0 then return false end
     local info={book_id=scope.book_id,chapter_uid=scope.chapter_uid,
         range=anchor and anchor.range or "",quote=anchor and anchor.quote or (own[1] and own[1].quote),
-        own=own,own_only=hit==nil}
+        own=own,own_only=hit==nil,personal_book_id=own_scope.book_id}
     return self:_show_paragraph_thoughts(info)
 end
 
@@ -34634,10 +35562,17 @@ function Plugin:_refresh_current_comment_overlay(force)
     end
     overlay:setEnabled(self:_thoughts_enabled())
     if not self:_thoughts_enabled() then return true end
-    local scope=self:_current_thought_favorite_scope()
-    if scope.book_id=="" or scope.chapter_uid=="" then
-        overlay:setRecords({});return false
+    local scope=self:_public_comment_scope()
+    local function clear()
+        if self._comment_projection_task then
+            UIManager:unschedule(self._comment_projection_task)
+            self._comment_projection_task=nil
+        end
+        self._comment_overlay_chapter=nil
+        if overlay:setRecords({}) then UIManager:setDirty(self.ui,"ui") end
+        return false
     end
+    if scope.book_id=="" or scope.chapter_uid=="" then return clear() end
     if self:_local_comment_path() then
         local targets,rows,index=self:_local_comment_targets()
         local Map=require("miuread.local_chapter_map")
@@ -34672,15 +35607,33 @@ function Plugin:_refresh_current_comment_overlay(force)
         UIManager:setDirty(self.ui,"ui")
         return true
     end
-    local context=self:_current_book_record()
-    if not context or not context.record then
+    local record=scope.record
+    if not record then
         -- A stale reader session or missing book record must not leave marks
         -- from the previously opened chapter on the active page.
-        overlay:setRecords({})
-        self._comment_overlay_chapter=nil
-        return false
+        return clear()
     end
     local key=scope.book_id..":"..scope.chapter_uid
+    local target,linked=self:_linked_comment_target(scope)
+    if linked then
+        if not target then
+            self:_cancel_current_comment_marks("no corresponding bookstore chapter")
+            return clear()
+        end
+        local binding_key=self:_comment_binding_key()
+        local upload_uid=scope.chapter_uid
+        local remote_id,remote_uid=tostring(target.bookId),tostring(target.chapterUid)
+        key=binding_key..":"..upload_uid..":"..remote_id..":"..remote_uid
+        if force~=true and self._comment_overlay_chapter==key then return true end
+        local bounds=self:_comment_binding_bounds(scope)
+        local shape=bounds and bounds.single and ":single" or ":whole"
+        local binding=self:_local_binding()
+        local position_key=upload_uid..shape
+        record={local_bounds=bounds,local_document=true,reference=true,
+            location_get=function() return binding:locations(binding_key,remote_id,remote_uid,position_key) end,
+            location_save=function(entries) return binding:save_locations(binding_key,remote_id,remote_uid,entries,position_key) end}
+        scope={book_id=remote_id,chapter_uid=remote_uid,linked=true,upload_uid=upload_uid,binding_key=binding_key}
+    end
     if force~=true and self._comment_overlay_chapter==key then return true end
     if self._comment_projection_task then
         UIManager:unschedule(self._comment_projection_task)
@@ -34690,7 +35643,11 @@ function Plugin:_refresh_current_comment_overlay(force)
     self._comment_overlay_chapter=key
 
     local cached=self.comment_sync:load_marks(scope.book_id,scope.chapter_uid)
-    self:_schedule_current_comment_marks(scope,cached,context.record)
+    self:_schedule_current_comment_marks(scope,cached,record)
+    if scope.linked and not record.local_bounds then
+        if overlay:setRecords({}) then UIManager:setDirty(self.ui,"ui") end
+        return false
+    end
     local groups=self.comment_sync:load(scope.book_id,scope.chapter_uid) or {}
     local marks=cached and cached.underlines or {}
     local seen={}
@@ -34713,7 +35670,7 @@ function Plugin:_refresh_current_comment_overlay(force)
     local document=ui.document
     local visited=0
     local projection=coroutine.create(function()
-        return Locator.resolve(self.store,self.reader,ui,scope.book_id,scope.chapter_uid,context.record,groups,marks,function()
+        return Locator.resolve(self.store,self.reader,ui,scope.book_id,scope.chapter_uid,record,groups,marks,function()
             if visited>=4 then visited=0;coroutine.yield() end
             visited=visited+1
         end)
@@ -34742,19 +35699,24 @@ function Plugin:_refresh_current_comment_overlay(force)
             logger.warn("[MiuRead][CommentOverlay] locate failed",tostring(records))
             return
         end
+        if scope.linked then
+            if self:_comment_binding_key()~=scope.binding_key
+                or self:_public_comment_scope().chapter_uid~=scope.upload_uid then return end
+            for _,item in ipairs(records or {}) do item.linked=true end
+        end
         local changed=overlay:setRecords(records)
         logger.info("[MiuRead][CommentOverlay] projected","chapter=",scope.chapter_uid,
             "matched=",tostring(stats and stats.matched or 0),
             "unmatched=",tostring(stats and stats.unmatched or 0),
             "reason=",tostring(stats and stats.error or ""))
         local reason=stats and stats.error
-        if reason=="source_cache_missing" or reason=="eink_progress_chapter_text_differs"
-            or reason=="eink_comment_source_invalid" then
-            self:_schedule_current_comment_marks(scope,cached,context.record,true)
+        if not scope.linked and (reason=="source_cache_missing" or reason=="eink_progress_chapter_text_differs"
+            or reason=="eink_comment_source_invalid") then
+            self:_schedule_current_comment_marks(scope,cached,record,true)
         end
-        if #groups>0 and (not records or #records==0)
+        if not scope.linked and #groups>0 and (not records or #records==0)
             and not require("miuread.eink_comment_source").exists(self.store,scope.book_id,scope.chapter_uid,
-                tonumber(context.record.progress_source_book_version)) then
+                tonumber(record.progress_source_book_version)) then
             self._comment_overlay_chapter=nil
         end
         if changed then UIManager:setDirty(self.ui,"ui") end
@@ -34803,6 +35765,8 @@ function Plugin:onUpdatePos()
 end
 
 function Plugin:onDocumentRerendered()
+    self._comment_reading=nil
+    self:_cancel_next_comment_preload("document layout changed")
     if self._comment_overlay then self._comment_overlay:invalidate() end
     if self._personal_thought_overlay then self._personal_thought_overlay:invalidate() end
 end
@@ -35492,7 +36456,7 @@ function Plugin:_watch_downloaded_entitlement(path,reset)
     if previous and previous.timer then UIManager:unschedule(previous.timer) end
     self._download_entitlement_reader=nil
     if not path then return end
-    local book,row,variant=self.store:file_record_fast(path,false)
+    local book,row,variant=self.store:file_record_fast(path,false,true)
     if not book or not row or not row.entitlement_owner then return end
     local record={book=book,record=row,variant=variant,path=path}
     local key=row.entitlement_owner..":"..tostring(book.book_id or "")
@@ -35618,6 +36582,8 @@ function Plugin:onReaderReady()
     HOME_SESSION.home_restore_active=false
 
     local ready_path=normalized_reader_file(self:_current_document_path())
+    local offline_chinese=package.loaded["miuread.offline_chinese"]
+    if offline_chinese then offline_chinese.release_other(ready_path) end
     local whole_resume=HOME_SESSION.whole_online_resume
     HOME_SESSION.whole_online_resume=nil
     if type(whole_resume)~="table" or whole_resume.path~=ready_path then whole_resume=nil end
@@ -35751,13 +36717,13 @@ function Plugin:onReaderReady()
         local book,record,variant
         if path then
             if self:_reader_session_is_weread() then
-                book,record,variant=self.store:file_record_fast(path,false)
-                if not book then book,record,variant=self.store:identify_file(path,false) end
+                book,record,variant=self.store:recover_miuread_file(path,true)
             end
             self:_record_recent_read(path,book,record)
         end
-        if record and (record.eink_content_mode=="eink-online" or record.variant=="online")
-            and (tonumber((record.image_summary or {}).required_missing) or 0)>0 then
+        local online_record=record and (record.eink_content_mode=="eink-online" or record.variant=="online")
+        if online_record then self:_schedule_online_reader_cover(book,record) end
+        if online_record and (tonumber((record.image_summary or {}).required_missing) or 0)>0 then
             self:status_toast("阅读","正文已打开，部分插图暂未加载",4)
             local uid=tostring(((record.chapter_map or {})[1] or {}).uid or "")
             local plan=record.image_repair
@@ -36040,6 +37006,7 @@ function Plugin:onNetworkConnected()
                 self:_home_refresh_remote(false,false)
             end
         elseif self.ui and self.ui.document and self:_reader_session_is_weread() then
+            self:_retry_online_reader_cover()
             self._current_comment_marks_last=nil
             self:_schedule_comment_overlay_refresh(true)
             self:_schedule_next_comment_preload(3)
@@ -36146,6 +37113,21 @@ function Plugin:onPageUpdate(page)
         self:_schedule_comment_overlay_refresh(false)
     end
     if weread then
+        local state=self._comment_reading
+        if current and self.ui and self.ui.document then
+            if not state or state.document~=self.ui.document then
+                state={document=self.ui.document}
+                self._comment_reading=state
+            end
+            local previous=state.page
+            local forward=self._public_comment_forward_turn==true
+            local completion=require("miuread.comment_reading").observe(state,current,forward)
+            if completion then self:_finish_public_comment_chapter(completion) end
+            if completion or (previous and previous~=current and not forward)
+                or (state.chapter and state.chapter.next_page and current>=state.chapter.next_page) then
+                self:_cancel_next_comment_preload("reader moved")
+            end
+        end
         if self._download_entitlement_reader then self:_update_downloaded_entitlement(page) end
         self.sync:on_page(page)
         self:_schedule_thought_prewarm()
@@ -37153,6 +38135,11 @@ function Plugin:onNotCharging()
 end
 
 function Plugin:onSuspend()
+    local cover=HOME_SESSION.online_cover_work
+    if cover then
+        HOME_SESSION.online_cover_work=nil
+        cover.async:cancel("suspend")
+    end
     self:_cancel_eink_source_prewarm("suspend")
     self:_cancel_current_comment_marks("suspend")
     self:_legacy_coordinate_pause("device suspend")
@@ -37369,6 +38356,8 @@ function Plugin:onSuspend()
     StatusToast.set_blocked(true)
     StatusToast.close()
     self:_cancel_thought_prewarm("suspend")
+    self:_cancel_current_comment_marks("suspend")
+    self:_cancel_next_comment_preload("suspend")
     Thoughts.clear_memory_cache()
     collectgarbage("step",96)
     logger.info("[MiuRead][RuntimePressure] reader transient caches released","reason=suspend")
@@ -37524,7 +38513,9 @@ function Plugin:onResume()
     HOME_SESSION.suspended=false
     StatusToast.set_blocked(false)
     if self.ui and self.ui.document and self:_reader_session_is_weread() then
+        self:_retry_online_reader_cover()
         self:_schedule_comment_overlay_refresh(true)
+        self:_schedule_next_comment_preload(4)
     end
     -- The suspend freeze stops the download idle pump; re-arm it in case a
     -- hibernated download is still waiting for a memory window.
