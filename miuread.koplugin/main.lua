@@ -15329,10 +15329,9 @@ function Plugin:_reader_chinese_profile()
         return cached.profile,cached
     end
     cached={document=ui.document,path=path,fingerprint=fingerprint}
-    local settings=ui.doc_settings
-    if settings and type(settings.getSidecarDir)=="function" then
-        local ok,dir=pcall(settings.getSidecarDir,settings,path,"doc")
-        if ok and type(dir)=="string" and dir~="" then cached.file=dir.."/miuread-chinese.json" end
+    if self.store and self.store.temp_dir then
+        local key=require("miuread.digests").sha256(path)
+        cached.file=self.store.temp_dir.."/chinese-display-"..key..".json"
     end
     cached.profile=translation.read_chinese_profile(cached.file,fingerprint)
     self._reader_chinese_cache=cached
@@ -15858,9 +15857,13 @@ function Plugin:_install_marks_getCssText_wrapper(st)
         local base=original(instance)
         local extra=self:_annotation_mark_hide_css()
         if extra~=nil then base=(base and base~="" and base.."\n" or "")..extra end
-        local translation=self:_reader_translation_css()
-        if translation~=nil then base=(base and base~="" and base.."\n" or "")..translation end
         local chinese=self:_reader_chinese_css()
+        local translation=self:_reader_translation_css()
+        local cached=self._reader_chinese_cache
+        if translation==nil and cached and cached.profile and self:_reader_translation_mode()=="original" then
+            translation=cached.profile.original_translation_css
+        end
+        if translation~=nil then base=(base and base~="" and base.."\n" or "")..translation end
         if chinese~=nil then base=(base and base~="" and base.."\n" or "")..chinese end
         return base
     end
@@ -26783,6 +26786,7 @@ local function is_download_temp_name(name)
         or name:match("^extension%-.+%.curl%.error$")
         or name:match("^extension%-json%-.+%.json$")
         or name:match("^extension%-stage%-.+")
+        or CacheCleanupTask.is_chinese_display_cache(name)
 end
 local function is_epub_residue_name(name)
     name=tostring(name or "")

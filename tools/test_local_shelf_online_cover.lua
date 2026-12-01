@@ -390,7 +390,7 @@ if arg and arg[1] then
 
     toolbar._reader_chinese_profile=reader_chinese_profile
     toolbar._current_document_path=function() return path end
-    toolbar.ui.doc_settings.getSidecarDir=function() return arg[1] end
+    toolbar.store={temp_dir=arg[1]}
     local modified=10
     translation_env.lfs=require("libs/libkoreader-lfs")
     translation_env.lfs.attributes=function() return {size=123,modification=modified} end
@@ -427,10 +427,25 @@ if arg and arg[1] then
     callback({ok=true,value=prepared})
     assert(simplified==false and opens==4 and #prepared.chapters==12)
     assert(toolbar:_reader_chinese_css():find("wr%-simplified"))
+    assert(toolbar._reader_chinese_cache.file:match("/chinese%-display%-%x+%.json$"))
+    method(toolbar,"_install_marks_getCssText_wrapper",{})
+    toolbar._annotation_mark_hide_css=function() return nil end
+    toolbar._reader_translation_css=function() return nil end
+    toolbar.ui.styletweak={getCssText=function() return "/* existing CSS */" end}
+    assert(toolbar:_install_marks_getCssText_wrapper(toolbar.ui.styletweak))
+    mode="original"
+    local css=toolbar.ui.styletweak:getCssText()
+    assert(css:find(".wr-translation { display: none !important; }",1,true))
+    assert(css:find(".wr-simplified { display: none !important; }",1,true))
+    mode="bilingual"
+    assert(not toolbar.ui.styletweak:getCssText():find(".wr-translation",1,true))
 
     toolbar.ui.document={}
     toolbar._reader_chinese_cache=nil
     assert(toolbar:_reader_chinese_css():find("wr%-simplified") and opens==4)
+    cached_json.profile={chapters={false}}
+    toolbar._reader_chinese_cache=nil
+    assert(toolbar:_reader_chinese_css()==nil and opens==4)
     modified=11
     assert(not toolbar:_reader_chinese_css() and opens==4)
     toolbar:_restore_reader_chinese()

@@ -83,6 +83,12 @@ local function path_size(path)
     return total
 end
 
+function CacheCleanupTask.is_chinese_display_cache(name)
+    name=tostring(name or ""):gsub("%.tmp%-%d+%-%d+$",""):gsub("%.previous%-%d+%-%d+$","")
+    local hash=name:match("^chinese%-display%-([0-9a-f]+)%.json$")
+    return hash~=nil and #hash==64
+end
+
 local function is_download_temp_name(name)
     name = tostring(name or "")
     return name == "download-task-owner.json"
@@ -96,6 +102,7 @@ local function is_download_temp_name(name)
         or name:match("^extension%-.+%.zip$") ~= nil
         or name:match("^extension%-json%-.+%.json$") ~= nil
         or name:match("^extension%-stage%-.+") ~= nil
+        or CacheCleanupTask.is_chinese_display_cache(name)
 end
 
 local function validate_delete_path(path, policy)
