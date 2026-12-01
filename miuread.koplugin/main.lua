@@ -15317,33 +15317,78 @@ function Plugin:_reader_chinese_simplified()
     if settings then return settings:readSetting("miuread_chinese_simplified") end
 end
 
+function Plugin:_reader_chinese_profile()
+    local ui=self.ui
+    local path=tostring(self:_current_document_path() or "")
+    if not (ui and ui.document) or not path:lower():match("%.epub$") then return nil end
+    local translation=require("miuread.translation")
+    local fingerprint=translation.chinese_fingerprint(path,lfs.attributes(path))
+    if not fingerprint then return nil end
+    local cached=self._reader_chinese_cache
+    if cached and cached.document==ui.document and cached.fingerprint==fingerprint then
+        return cached.profile,cached
+    end
+    cached={document=ui.document,path=path,fingerprint=fingerprint}
+    local settings=ui.doc_settings
+    if settings and type(settings.getSidecarDir)=="function" then
+        local ok,dir=pcall(settings.getSidecarDir,settings,path,"doc")
+        if ok and type(dir)=="string" and dir~="" then cached.file=dir.."/miuread-chinese.json" end
+    end
+    cached.profile=translation.read_chinese_profile(cached.file,fingerprint)
+    self._reader_chinese_cache=cached
+    return cached.profile,cached
+end
+
+function Plugin:_prepare_reader_chinese_profile(cached,on_ready,interactive)
+    cached.on_ready=on_ready
+    cached.interactive=interactive
+    if cached.loading then return true end
+    local worker=self._reader_chinese_profile_worker
+    if not worker then
+        worker=Async:new(self.store,{allow_android=true,disable_fallback=true})
+        self._reader_chinese_profile_worker=worker
+    elseif worker:busy() then
+        worker:cancel("Chinese display document changed")
+    end
+    local path,file,fingerprint=cached.path,cached.file,cached.fingerprint
+    local started=worker:run("reader-chinese-profile",function()
+        return require("miuread.translation").prepare_chinese_profile(path,file,fingerprint)
+    end,function(result)
+        cached.loading=false
+        if reader_close_active() or not (self.ui and self.ui.document==cached.document) then return end
+        local _,current=self:_reader_chinese_profile()
+        if current~=cached then return end
+        if result and result.ok and type(result.value)=="table" then
+            cached.profile=result.value
+            cached.on_ready(cached.profile)
+        elseif cached.interactive then self:toast("暂时无法读取简繁正文",2) end
+        cached.on_ready=nil
+    end,60)
+    cached.loading=started
+    if not started and interactive then self:toast("暂时无法启动简繁正文检查",2) end
+    return started
+end
+
 function Plugin:_reader_chinese_css()
     local simplified=self:_reader_chinese_simplified()
     if simplified==nil then return nil end
-    local profile=self:_reader_translation_profile()
-    local cached=self._reader_translation_cache
-    if cached and cached.chinese_mode==simplified then return cached.chinese_css end
+    local profile,cached=self:_reader_chinese_profile()
+    if not profile then return nil end
+    if cached.chinese_mode==simplified then return cached.chinese_css end
     local css=require("miuread.translation").chinese_css(profile,simplified)
-    if cached then
-        cached.chinese_mode=simplified
-        cached.chinese_css=css
-    end
+    cached.chinese_mode=simplified
+    cached.chinese_css=css
     return css
 end
 
-function Plugin:_toggle_reader_chinese()
+function Plugin:_apply_reader_chinese(profile,simplified)
     local ui=self.ui
     local settings=ui and ui.doc_settings
     local st=ui and ui.styletweak
     if not (settings and st and type(ui.handleEvent)=="function") then return false end
     local translation=require("miuread.translation")
-    local profile=self:_reader_translation_profile()
-    if not translation.has_chinese_pair(profile,self:_reader_translation_current_uid()) then
-        return self:_show_reader_chinese_excerpt()
-    end
     if not self:_install_marks_getCssText_wrapper(st) then return false end
     local previous=self:_reader_chinese_simplified()
-    local simplified=not previous
     local xp=ui.rolling and ui.rolling.xpointer
     local target,paragraph=translation.remap_chinese_xpointer(profile,xp,simplified)
     settings:saveSetting("miuread_chinese_simplified",simplified)
@@ -15365,6 +15410,35 @@ function Plugin:_toggle_reader_chinese()
     end
     self:toast(simplified and "简体" or "繁体",1.5)
     return true
+end
+
+function Plugin:_restore_reader_chinese()
+    local simplified=self:_reader_chinese_simplified()
+    if simplified==nil then return end
+    local profile,cached=self:_reader_chinese_profile()
+    if not cached or cached.loading or cached.chinese_mode==simplified then return end
+    local function restore(prepared)
+        if #prepared.chapters>0 then self:_apply_reader_chinese(prepared,simplified) end
+    end
+    if profile then restore(profile)
+    else self:_prepare_reader_chinese_profile(cached,restore,false) end
+end
+
+function Plugin:_toggle_reader_chinese()
+    local translation=require("miuread.translation")
+    local uid=self:_reader_translation_current_uid()
+    local function toggle(profile)
+        if uid~=self:_reader_translation_current_uid() then return self:_restore_reader_chinese() end
+        if not translation.has_chinese_pair(profile,uid) then
+            return self:_show_reader_chinese_excerpt()
+        end
+        return self:_apply_reader_chinese(profile,not self:_reader_chinese_simplified())
+    end
+    local profile,cached=self:_reader_chinese_profile()
+    if profile or not cached then return toggle(profile) end
+    local started=self:_prepare_reader_chinese_profile(cached,toggle,true)
+    if started then self:toast("正在检查简繁正文",2) end
+    return started
 end
 
 function Plugin:_reader_offline_chinese_path()
@@ -19891,7 +19965,7 @@ function Plugin:_reader_quick_panel_options()
     if self:_reader_translation_candidate() then
         actions[#actions+1]={key="chinese",icon="swap",label="简繁",
             active=self:_reader_chinese_simplified()==true and require("miuread.translation").has_chinese_pair(
-                self:_reader_translation_profile(),self:_reader_translation_current_uid()),
+                self:_reader_chinese_profile(),self:_reader_translation_current_uid()),
             callback=function() self:_toggle_reader_chinese() end}
         local action={key="translation",icon="swap",label="双语",
             active=self:_reader_bilingual_active(),
@@ -36692,6 +36766,7 @@ function Plugin:onReaderReady()
             if placed then logger.info("[MiuRead][ChapterNav] restored reading position","chapter=",pos.chapter_uid) end
         end
         self:_sync_reader_toolbar_hooks("reader ready")
+        if is_weread then self:_restore_reader_chinese() end
         if continuous_switch then
             -- Keep the shared switch target around briefly so the old ReaderUI
             -- can still classify a late CloseDocument as the same-book handoff.
@@ -39011,6 +39086,8 @@ function Plugin:_schedule_post_reader_work(reason,delay,phase)
 end
 
 function Plugin:onCloseDocument()
+    if self._reader_chinese_profile_worker then self._reader_chinese_profile_worker:cancel("document close") end
+    self._reader_chinese_cache=nil
     self:_remember_home_body_font()
     self:_cancel_eink_source_prewarm("document close")
     if self._limited_read_timer then UIManager:unschedule(self._limited_read_timer);self._limited_read_timer=nil end
