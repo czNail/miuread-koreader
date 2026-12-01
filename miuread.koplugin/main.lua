@@ -15495,7 +15495,7 @@ function Plugin:_reader_excerpt_valid(snapshot)
 end
 
 function Plugin:_reader_excerpt_job(label,task,callback)
-    local worker=self._reader_excerpt_worker or Async:new(self.store,{disable_fallback=true,poll_interval=.3})
+    local worker=self._reader_excerpt_worker or Async:new(self.store,{allow_android=true,disable_fallback=true,poll_interval=.3})
     self._reader_excerpt_worker=worker
     if worker:busy() then
         self:toast("当前页正在处理",2)
