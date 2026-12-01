@@ -27500,6 +27500,11 @@ function Plugin:_clear_prefetched_chapters(book_id,title)
                 commit=function()
                     self.store:prune_hidden_prefetch()
                 end,
+                on_complete=function(result)
+                    if not result.ok and (tonumber(result.removed) or 0)>0 then
+                        self.store:prune_hidden_prefetch()
+                    end
+                end,
                 policy={mode="prefetch_delete"},operation="清理下一章预读取缓存",
             })
         end,

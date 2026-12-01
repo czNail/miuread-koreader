@@ -32,7 +32,8 @@ os.remove=function(path) paths[path]=nil; return true end
 
 local Store={data_dir="/data",prefetch_dir="/data/prefetch",cache_books_dir="/data/cache",
     covers_dir="/data/covers",temp_dir="/data/tmp",books_root=function() return "/books" end}
-local task=require("miuread.cache_cleanup_task"):new(Store)
+local CacheCleanupTask=require("miuread.cache_cleanup_task")
+local task=CacheCleanupTask:new(Store)
 local policy={mode="prefetch_delete"}
 local result
 local function done(value) result=value end
@@ -46,3 +47,32 @@ task:_finish(task.job)
 assert(result.ok and result.removed==2 and result.freed_bytes==200)
 assert(paths["/books/ordinary.epub"] and paths["/data/prefetch/book/3-online.epub"])
 os.remove=original_remove
+
+-- Check that the menu reconciles successful removals even on a partial error.
+local source=assert(io.open("miuread.koplugin/main.lua","rb"))
+local body=source:read("*a")
+source:close()
+local first=assert(body:find("function Plugin:_clear_prefetched_chapters(",1,true))
+local last=assert(body:find("\nend\n",first,true))
+local confirmations,pruned,scanned=0,0,0
+local owner={
+    store={reload=function() end,prune_missing_files=function() end,
+        prune_hidden_prefetch=function() pruned=pruned+1 end},
+    _guard_cache_action=function() return false end,
+    _prefetch_cleanup_candidates=function()
+        scanned=scanned+1
+        return {{file="hidden.epub"}},{"hidden.epub"},0
+    end,
+    _run_cache_cleanup=function(_,files,options)
+        assert(files[1]=="hidden.epub" and options.policy.mode=="prefetch_delete")
+        options.on_complete({ok=false,removed=0})
+        assert(pruned==0)
+        options.on_complete({ok=false,removed=1})
+        assert(pruned==1)
+    end,
+}
+local env={Plugin=owner,ConfirmBox={new=function(_,options) return options end},
+    UIManager={show=function(_,dialog) confirmations=confirmations+1; dialog.ok_callback() end}}
+setfenv(assert(loadstring(body:sub(first,last+3))),setmetatable(env,{__index=_G}))()
+owner:_clear_prefetched_chapters("book")
+assert(confirmations==1 and scanned==2 and pruned==1)
