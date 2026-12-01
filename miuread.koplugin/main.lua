@@ -27402,7 +27402,7 @@ end
 function Plugin:_clear_prefetched_chapters(book_id,title)
     if self:_guard_cache_action("清理预读取缓存",function() self:_clear_prefetched_chapters(book_id,title) end) then return end
     self.store:reload(); self.store:prune_missing_files()
-    local entries,paths,kept=self:_prefetch_cleanup_candidates(book_id)
+    local entries,_,kept=self:_prefetch_cleanup_candidates(book_id)
     if #entries==0 then
         self:toast(kept>0 and "当前正在阅读的预读取缓存已保留" or "没有可清理的下一章预读取缓存")
         return
@@ -27414,18 +27414,15 @@ function Plugin:_clear_prefetched_chapters(book_id,title)
         ok_text="清理",
         cancel_text="取消",
         ok_callback=function()
+            self.store:reload()
+            local _,paths=self:_prefetch_cleanup_candidates(book_id)
             self:_run_cache_cleanup(paths,{
                 progress_text="正在清理下一章预读取缓存……",
                 done_text="下一章预读取缓存已清理",
                 commit=function()
-                    for _,entry in ipairs(entries) do
-                        if type(self.store.forget_hidden_prefetch)=="function" then
-                            self.store:forget_hidden_prefetch(entry.book_id,entry.uid,entry.kind,false)
-                        end
-                    end
-                    self.store:prune_missing_files()
+                    self.store:prune_hidden_prefetch()
                 end,
-                policy={mode="chapter_delete"},operation="清理下一章预读取缓存",
+                policy={mode="prefetch_delete"},operation="清理下一章预读取缓存",
             })
         end,
     })
